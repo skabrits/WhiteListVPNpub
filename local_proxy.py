@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Local HTTP CONNECT proxy for Yandex WebDAV Pack Proxy.
+
+Production transport model:
+- browser TCP streams are kept in memory on endpoints;
+- all streams are multiplexed into ordered pack files;
+- WebDAV hot path is only deterministic GET/PUT of pack files.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import random
+import socket
+import time
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
+from urllib.parse import urlsplit
+
+from dotenv import load_dotenv
+
+import sys
+
+from yd_transport import (
+    FT_CLOSE,
+    FT_DATA,
+    FT_EOF,
+    FT_ERROR,
+    FT_OPEN,
+    FT_OPEN_OK,
+    FT_STATUS,
+    FRAME_NAMES,
+    LaneReader,
+    LaneWriter,
+    PackReader,
+    PackWriter,
+    WebDAVClient,
+    RestDiskClient,
+    StreamReassembler,
+    base_path,
+    bool_env,
+    classify_host_port,
+    float_env,
+    host_name,
+    int_env,
+    maybe_autotune_webdav,
+    maybe_autotune_rest,
+    choose_data_write_backend,
+    autotune_snapshot,
+    apply_autotune_lane_policy,
+    per_process_rps,
+    run_name,
+    setup_logging,
+    transport_dirs,
+    webdav_credentials,
+    webdav_url,
+)
+
+
+@dataclass
+class ClientStream:
+    sid: int
+    writer: asyncio.StreamWriter
+    opened: asyncio.Event
+    mode: str = "unknown"
+    host: str = ""
+    port: int = 0
+    stream_class: str = "foreground"
+    opened_at: float = 0.0
+    last_activity: float = 0.0
+    client_bytes: int = 0
+    server_bytes: int = 0
+    client_frames: int = 0
+    server_frames: int = 0
+    state: str = "alloc"
+    close_reason: str = ""
+    closed: bool = False
+    error: str = ""
+    connect_accepted: bool = False
+
+
+
+
+def directional_rps(direction: str) -> float:
+    """RPS budget for one WebDAV direction.
+
+    Pack transport is full-duplex: local->relay PUTs must not starve
+    relay->local GETs during TLS bootstrap.  By default every direction gets
+    the configured per-process RPS; if YD_WEBDAV_FULL_DUPLEX_RPS=0, split the
+    old budget between read/write.
+    """
+    base = per_process_rps()
+    specific = os.getenv(f"YD_WEBDAV_{direction.upper()}_RPS")
+    if specific:
+        try:
+            return float(specific)
+        except ValueError:
+            return base
+    if bool_env("YD_WEBDAV_FULL_DUPLEX_RPS", True):
+        return base
+    return max(0.5, base * (0.55 if direction == "read" else 0.45))
+
+
+
+def data_lane_backend(kind: str) -> str:
+    """Raw backend setting for priority-lane DATA packs.
+
+    v66 keeps `auto` as auto until after WebDAV/REST autotune.  v65 resolved
+    auto to REST merely because a token existed, which was wrong.
+    """
+    raw = (
+        os.getenv(f"YD_DATA_LANE_{kind.upper()}_BACKEND")
+        or os.getenv("YD_DATA_LANE_BACKEND")
+        or ("auto" if kind == "write" else "webdav")
+    ).strip().lower()
+    if raw not in {"auto", "webdav", "rest", "extra-rest"}:
+        logging.warning("unknown YD_DATA_LANE_%s_BACKEND=%r; using auto", kind.upper(), raw)
+        return "auto" if kind == "write" else "webdav"
+    return raw
+
+
+def unique_clients(*clients):
+    out = []
+    seen = set()
+    for c in clients:
+        if id(c) not in seen:
+            out.append(c)
+            seen.add(id(c))
+    return tuple(out)
+
+def aggregate_webdav(*clients: WebDAVClient) -> dict:
+    snaps = [c.limiter.snapshot() for c in clients]
+    if not snaps:
+        return {}
+    return {
+        "configured_rps": sum(x.get("configured_rps", 0.0) for x in snaps),
+        "effective_rps": sum(x.get("effective_rps", 0.0) for x in snaps),
+        "min_rps": sum(x.get("min_rps", 0.0) for x in snaps),
+        "total_429": sum(x.get("total_429", 0) for x in snaps),
+        "total_requests": sum(x.get("total_requests", 0) for x in snaps),
+        "total_errors": sum(x.get("total_errors", 0) for x in snaps),
+        "directions": snaps,
+    }
+
+
+class LocalProxy:
+    def __init__(self, to_relay: PackWriter, from_relay: PackReader, *, run: str, base: str, webdav_clients: tuple[WebDAVClient, ...] = ()) -> None:
+        self.to_relay = to_relay
+        self.from_relay = from_relay
+        self.run = run
+        self.base = base
+        self.next_sid = random.randint(1, 2**40)
+        self.streams: Dict[int, ClientStream] = {}
+        self.started_at = time.time()
+        self.started_mono = time.monotonic()
+        self.opened_total = 0
+        self.closed_total = 0
+        self.error_total = 0
+        self.bytes_to_relay = 0
+        self.bytes_from_relay = 0
+        self.frames_to_relay = 0
+        self.frames_from_relay = 0
+        self.last_error = ""
+        self.closed_recent: list[dict] = []
+        self.status_interval = float_env("YD_STATUS_INTERVAL", 5.0)
+        self.webdav_clients = webdav_clients
+        self.reassembler = StreamReassembler("relay_to_local")
+
+    def alloc(self, writer: asyncio.StreamWriter) -> ClientStream:
+        self.next_sid += 1
+        now = time.monotonic()
+        st = ClientStream(self.next_sid, writer, asyncio.Event(), opened_at=now, last_activity=now)
+        self.streams[st.sid] = st
+        self.opened_total += 1
+        self.from_relay.boost()
+        return st
+
+    def touch(self, st: ClientStream) -> None:
+        st.last_activity = time.monotonic()
+
+    def snapshot(self) -> dict:
+        now = time.monotonic()
+        active = []
+        for st in list(self.streams.values()):
+            active.append({
+                "sid": st.sid,
+                "target": f"{st.host}:{st.port}" if st.host else "",
+                "mode": st.mode,
+                "class": st.stream_class,
+                "state": st.state,
+                "age_s": max(0.0, now - st.opened_at),
+                "idle_s": max(0.0, now - st.last_activity),
+                "client_bytes": st.client_bytes,
+                "server_bytes": st.server_bytes,
+                "client_frames": st.client_frames,
+                "server_frames": st.server_frames,
+                "closed": st.closed,
+                "close_reason": st.close_reason,
+                "error": st.error,
+            })
+        active.sort(key=lambda x: (x.get("state") != "bootstrap", x.get("class") == "background", -float(x.get("idle_s", 0))))
+        return {
+            "role": "local-proxy",
+            "pid": os.getpid(),
+            "host": host_name(),
+            "updated_at": time.time(),
+            "uptime_s": now - self.started_mono,
+            "run": self.run,
+            "base": self.base,
+            "transport": "pack-log",
+            "summary": {
+                "active": len(active),
+                "opened": self.opened_total,
+                "closed": self.closed_total,
+                "errors": self.error_total,
+                "bytes_to_relay": self.bytes_to_relay,
+                "bytes_from_relay": self.bytes_from_relay,
+                "frames_to_relay": self.frames_to_relay,
+                "frames_from_relay": self.frames_from_relay,
+                "last_error": self.last_error,
+            },
+            "writer": self.to_relay.snapshot(),
+            "reader": self.from_relay.snapshot(),
+            "reassembly": self.reassembler.snapshot(),
+            "webdav": aggregate_webdav(*self.webdav_clients),
+            "autotune": autotune_snapshot(),
+            "active": active[:250],
+            "recent_closed": list(reversed(self.closed_recent[-80:])),
+        }
+
+    async def status_loop(self) -> None:
+        while True:
+            try:
+                payload = json.dumps(self.snapshot(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                await self.to_relay.send(FT_STATUS, 0, payload, priority=4)
+            except Exception as exc:
+                logging.debug("status publish failed: %r", exc)
+            await asyncio.sleep(max(1.0, self.status_interval))
+
+    async def incoming_loop(self) -> None:
+        while True:
+            # No active local streams means relay->local data would be stale/no-op;
+            # avoid hot polling empty r2l in that state.
+            while not self.streams:
+                await asyncio.sleep(0.05)
+            frames = await self.from_relay.next_frames(active=lambda: bool(self.streams))
+            for raw_frame in frames:
+                self.frames_from_relay += 1
+                for frame in self.reassembler.process(raw_frame):
+                    st = self.streams.get(frame.stream_id)
+                    logging.debug("R->L %s sid=%s bytes=%d", FRAME_NAMES.get(frame.typ, frame.typ), frame.stream_id, len(frame.payload))
+                    if st is None:
+                        continue
+                    self.touch(st)
+                    if frame.typ == FT_OPEN_OK:
+                        st.state = "open"
+                        st.opened.set()
+                    elif frame.typ == FT_ERROR:
+                        st.error = frame.payload.decode("utf-8", "replace")
+                        st.state = "error"
+                        expected = st.error.startswith("expected-upstream-open-failed")
+                        if not expected:
+                            self.error_total += 1
+                            self.last_error = st.error[:300]
+                        st.opened.set()
+                        if not st.closed and not st.connect_accepted:
+                            try:
+                                body = st.error.encode("utf-8", "replace")
+                                st.writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n" + body)
+                                await st.writer.drain()
+                            except Exception:
+                                pass
+                        await self.close_stream(st, notify=False, reason="expected-open-failed" if expected else "relay-error")
+                    elif frame.typ == FT_DATA:
+                        if st.closed:
+                            continue
+                        try:
+                            st.server_frames += 1
+                            st.server_bytes += len(frame.payload)
+                            self.bytes_from_relay += len(frame.payload)
+                            st.state = "open"
+                            st.writer.write(frame.payload)
+                            await st.writer.drain()
+                            self.from_relay.boost()
+                        except Exception:
+                            await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
+                            self.frames_to_relay += 1
+                            await self.close_stream(st, notify=False, reason="client-write-failed")
+                    elif frame.typ == FT_EOF:
+                        st.opened.set()
+                        await self.close_stream(st, notify=False, reason="remote-eof", purge_pending=False)
+                    elif frame.typ == FT_CLOSE:
+                        st.opened.set()
+                        await self.close_stream(st, notify=False, reason="remote-close", purge_pending=False)
+
+    async def close_stream(self, st: ClientStream, *, notify: bool, reason: str = "finished", purge_pending: bool = True) -> None:
+        if st.closed:
+            return
+        st.closed = True
+        st.close_reason = reason
+        st.state = "closed"
+        self.closed_total += 1
+        removed = 0
+        if purge_pending:
+            removed = await self.to_relay.cancel_stream(st.sid)
+            if removed:
+                logging.debug("sid=%s dropped %d stale outgoing frames before close", st.sid, removed)
+        if notify:
+            await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
+            self.frames_to_relay += 1
+        try:
+            st.writer.close()
+            await st.writer.wait_closed()
+        except Exception:
+            pass
+        self.streams.pop(st.sid, None)
+        self.closed_recent.append({
+            "sid": st.sid,
+            "target": f"{st.host}:{st.port}" if st.host else "",
+            "class": st.stream_class,
+            "duration_s": max(0.0, time.monotonic() - st.opened_at),
+            "client_bytes": st.client_bytes,
+            "server_bytes": st.server_bytes,
+            "reason": reason,
+            "error": st.error,
+            "closed_at": time.time(),
+        })
+        self.closed_recent = self.closed_recent[-100:]
+
+    async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        st = self.alloc(writer)
+        peer = writer.get_extra_info("peername")
+        try:
+            header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=float_env("YD_CLIENT_HEADER_TIMEOUT", 30.0))
+            mode, host, port, initial = parse_proxy_request(header)
+        except Exception as exc:
+            logging.debug("bad proxy request from %s: %r", peer, exc)
+            try:
+                writer.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+            finally:
+                await self.close_stream(st, notify=False, reason="bad-request")
+            return
+
+        st.mode = mode
+        st.host = host
+        st.port = port
+        st.stream_class = classify_host_port(host, port)
+        st.state = "bootstrap"
+        self.touch(st)
+        logging.info("sid=%s %s %s:%s [%s] from %s", st.sid, mode, host, port, st.stream_class, peer)
+
+        await self.to_relay.send(FT_OPEN, st.sid, json.dumps({"host": host, "port": port}).encode("utf-8"), priority=0)
+        self.frames_to_relay += 1
+        self.from_relay.boost()
+
+        lazy_connect = bool_env("YD_LAZY_CONNECT_200", True)
+        if mode == "CONNECT" and lazy_connect:
+            writer.write(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: yd-pack-proxy\r\n\r\n")
+            await writer.drain()
+            st.connect_accepted = True
+        else:
+            try:
+                await asyncio.wait_for(st.opened.wait(), timeout=float_env("YD_OPEN_TIMEOUT", 120.0))
+            except asyncio.TimeoutError:
+                try:
+                    writer.write(b"HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                finally:
+                    await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
+                    self.frames_to_relay += 1
+                    await self.close_stream(st, notify=False, reason="open-timeout")
+                return
+            if st.error or st.closed:
+                return
+            if mode == "CONNECT":
+                writer.write(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: yd-pack-proxy\r\n\r\n")
+                await writer.drain()
+                st.connect_accepted = True
+            else:
+                await self.send_client_data(st, initial)
+
+        purge_pending_on_close = True
+        try:
+            while not st.closed:
+                data = await reader.read(int_env("YD_SOCKET_READ", 262144))
+                if not data:
+                    # For CONNECT, browser EOF means the TCP tunnel is gone, not
+                    # a useful half-close.  Tell relay to stop upstream reads
+                    # immediately; otherwise it can keep receiving TLS/server
+                    # data for a stream that local has already removed.
+                    # For plain HTTP, EOF after request body is graceful: queued
+                    # request DATA must be allowed to drain before FT_EOF, not
+                    # scheduled for stale-stream purge.
+                    if st.mode == "CONNECT":
+                        await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
+                        purge_pending_on_close = True
+                    else:
+                        await self.to_relay.send(FT_EOF, st.sid, priority=0)
+                        purge_pending_on_close = False
+                    self.frames_to_relay += 1
+                    return
+                await self.send_client_data(st, data)
+        except Exception as exc:
+            logging.debug("client read failed sid=%s: %r", st.sid, exc)
+            await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
+            self.frames_to_relay += 1
+            purge_pending_on_close = True
+        finally:
+            await self.close_stream(st, notify=False, reason="client-closed", purge_pending=purge_pending_on_close)
+
+    def data_priority(self, st: ClientStream) -> int:
+        if st.client_frames < int_env("YD_BOOTSTRAP_FRAMES", 6) and st.client_bytes < int_env("YD_BOOTSTRAP_BYTES", 16 * 1024):
+            return 1
+        if st.stream_class == "background":
+            return 4
+        return 2
+
+    async def send_client_data(self, st: ClientStream, data: bytes) -> None:
+        if not data or st.closed:
+            return
+        prio = self.data_priority(st)
+        await self.to_relay.wait_can_accept(st.sid, priority=prio, incoming_bytes=len(data))
+        await self.to_relay.send(FT_DATA, st.sid, data, priority=prio)
+        st.client_frames += 1
+        st.client_bytes += len(data)
+        self.frames_to_relay += 1
+        self.bytes_to_relay += len(data)
+        self.touch(st)
+        self.from_relay.boost()
+
+
+def parse_host_port(authority: str, default_port: int) -> Tuple[str, int]:
+    authority = authority.strip()
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end < 0:
+            raise ValueError("bad IPv6 authority")
+        host = authority[1:end]
+        rest = authority[end + 1 :]
+        return host, int(rest[1:]) if rest.startswith(":") else default_port
+    if ":" in authority:
+        host, port = authority.rsplit(":", 1)
+        return host, int(port)
+    return authority, default_port
+
+
+def parse_proxy_request(header: bytes) -> Tuple[str, str, int, bytes]:
+    lines = header.split(b"\r\n")
+    method, target, version = lines[0].decode("latin1").split(" ", 2)
+    if method.upper() == "CONNECT":
+        host, port = parse_host_port(target, 443)
+        return "CONNECT", host, port, b""
+
+    parsed = urlsplit(target.decode("latin1"))
+    if parsed.scheme and parsed.hostname:
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+    else:
+        host_header = None
+        for line in lines[1:]:
+            if line.lower().startswith(b"host:"):
+                host_header = line.split(b":", 1)[1].decode("latin1").strip()
+                break
+        if not host_header:
+            raise ValueError("missing Host header")
+        host, port = parse_host_port(host_header, 80)
+        path = target.decode("latin1") or "/"
+
+    filtered = [line for line in lines[1:] if not line.lower().startswith(b"proxy-connection:")]
+    request = f"{method} {path} {version}\r\n".encode("latin1") + b"\r\n".join(filtered)
+    return "HTTP", host, port, request
+
+
+async def amain() -> None:
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="Local HTTP proxy endpoint for Yandex WebDAV Pack Proxy")
+    parser.add_argument("--host", "--listen-host", default=os.getenv("YD_PROXY_HOST", "127.0.0.1"))
+    parser.add_argument("--port", "--listen-port", type=int, default=int_env("YD_PROXY_PORT", 8899))
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+    setup_logging("local-proxy", verbose=args.verbose)
+    logging.info("booting; loading config and opening WebDAV sessions")
+
+    user, password = webdav_credentials()
+    base = base_path()
+    run = run_name()
+    _root, l2r, r2l = transport_dirs(base, run)
+
+    write_backend_requested = data_lane_backend("write")
+    read_backend_requested = data_lane_backend("read")
+    rest_available = bool(os.getenv("YD_REST_TOKEN") or os.getenv("YANDEX_DISK_TOKEN"))
+    logging.info(
+        "config listen=%s:%s run=%s base=%s url=%s rps(write/read)=%.2f/%.2f autotune=%s data_lane_requested(write/read)=%s/%s rest_token=%s",
+        args.host, args.port, run, base, webdav_url(), directional_rps("write"), directional_rps("read"),
+        bool_env("YD_STARTUP_AUTOTUNE", bool_env("YD_AUTOTUNE", True)), write_backend_requested, read_backend_requested,
+        "yes" if rest_available else "no",
+    )
+    async with AsyncExitStack() as stack:
+        dav_write = await stack.enter_async_context(WebDAVClient(webdav_url(), user, password, timeout=float_env("YD_WEBDAV_TIMEOUT", 180.0), rps=directional_rps("write")))
+        dav_read = await stack.enter_async_context(WebDAVClient(webdav_url(), user, password, timeout=float_env("YD_WEBDAV_TIMEOUT", 180.0), rps=directional_rps("read")))
+        rest_write = None
+        rest_read = None
+        if rest_available and write_backend_requested in {"auto", "rest", "extra-rest"}:
+            rest_write = await stack.enter_async_context(RestDiskClient.from_env(timeout=float_env("YD_REST_TIMEOUT", float_env("YD_WEBDAV_TIMEOUT", 180.0)), rps=float_env("YD_REST_DATA_WRITE_RPS", directional_rps("write")), name="local-rest-write-probe"))
+        if rest_available and (read_backend_requested == "rest" or write_backend_requested in {"auto", "rest", "extra-rest"}):
+            rest_read = await stack.enter_async_context(RestDiskClient.from_env(timeout=float_env("YD_REST_TIMEOUT", float_env("YD_WEBDAV_TIMEOUT", 180.0)), rps=float_env("YD_REST_DATA_READ_RPS", directional_rps("read")), name="local-rest-read"))
+
+        data_write = dav_write
+        data_read = dav_read
+        extra_write = None
+        extra_read = None
+
+        logging.info("ensuring transport dirs: %s and %s", l2r, r2l)
+        await dav_write.ensure_dir(l2r)
+        await dav_write.ensure_dir(r2l)
+        logging.info("transport dirs are ready")
+        await maybe_autotune_webdav(dav_write, f"{base.rstrip('/')}/runs/{run}/_bench", role="local")
+        if rest_write is not None and write_backend_requested in {"auto", "rest", "extra-rest"}:
+            await maybe_autotune_rest(rest_write, f"{base.rstrip('/')}/runs/{run}/_bench", role="local")
+        write_backend = choose_data_write_backend(write_backend_requested, rest_available=rest_write is not None, role="local")
+        apply_autotune_lane_policy(write_backend, role="local")
+        if write_backend == "rest":
+            data_write = rest_write or dav_write
+        elif write_backend == "extra-rest":
+            extra_write = rest_write
+        if read_backend_requested == "rest":
+            data_read = rest_read or dav_read
+        if write_backend == "extra-rest" and rest_read is not None:
+            extra_read = rest_read
+        read_backend = read_backend_requested
+
+        if bool_env("YD_PRIORITY_LANES", True):
+            for _d in (f"{l2r}/urgent", f"{r2l}/urgent"):
+                await dav_write.ensure_dir(_d)
+            for _d in (f"{l2r}/data", f"{r2l}/data"):
+                await dav_write.ensure_dir(_d)
+                if data_write is not dav_write:
+                    await data_write.ensure_dir(_d)
+            if extra_write is not None:
+                for _d in (f"{l2r}/extra", f"{r2l}/extra"):
+                    await extra_write.ensure_dir(_d)
+        writer_cls = LaneWriter if bool_env("YD_PRIORITY_LANES", True) else PackWriter
+        writer_kwargs = {"data_dav": data_write, "extra_dav": extra_write} if writer_cls is LaneWriter else {}
+        writer = writer_cls(
+            dav_write,
+            l2r,
+            flush_ms=int_env("YD_FLUSH_MS", 60),
+            bootstrap_flush_ms=int_env("YD_BOOTSTRAP_FLUSH_MS", 20),
+            max_pack_bytes=int_env("YD_MAX_PACK_BYTES", 32 * 1024 * 1024),
+            max_pack_frames=int_env("YD_MAX_PACK_FRAMES", 4096),
+            bootstrap_frames=int_env("YD_BOOTSTRAP_FRAMES", 6),
+            name="local_to_relay",
+            **writer_kwargs,
+        )
+        reader_cls = LaneReader if bool_env("YD_PRIORITY_LANES", True) else PackReader
+        reader_kwargs = {"data_dav": data_read, "extra_dav": extra_read} if reader_cls is LaneReader else {}
+        reader = reader_cls(
+            dav_read,
+            r2l,
+            idle_poll=float_env("YD_IDLE_POLL", 0.75),
+            hot_poll=float_env("YD_HOT_POLL", 0.05),
+            hot_window=float_env("YD_HOT_WINDOW", 45.0),
+            max_poll=float_env("YD_MAX_POLL", 5.0),
+            name="relay_to_local",
+            **reader_kwargs,
+        )
+        writer.start()
+        clients = unique_clients(dav_write, dav_read, data_write, data_read, extra_write, extra_read)
+        proxy = LocalProxy(writer, reader, run=run, base=base, webdav_clients=clients)
+        asyncio.create_task(proxy.incoming_loop(), name="relay-to-local")
+        asyncio.create_task(proxy.status_loop(), name="local-status")
+        server = await asyncio.start_server(proxy.handle_client, args.host, args.port, backlog=int_env("YD_PROXY_BACKLOG", 256))
+        total_rps = sum(getattr(c.limiter, "configured_rps", 0.0) for c in clients)
+        logging.info(
+            "started on %s:%s run=%s base=%s transport=pack-log rps=%.2f lazy_connect=%s data_lane(write/read)=%s/%s extra_write=%s",
+            args.host, args.port, run, base, total_rps, bool_env("YD_LAZY_CONNECT_200", True), write_backend, read_backend, "yes" if extra_write is not None else "no",
+        )
+        async with server:
+            await server.serve_forever()
+
+
+def install_windows_event_loop_policy() -> None:
+    if os.name == "nt" and bool_env("YD_WINDOWS_SELECTOR_LOOP", True):
+        try:
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    install_windows_event_loop_policy()
+    try:
+        asyncio.run(amain())
+    except KeyboardInterrupt:
+        pass
