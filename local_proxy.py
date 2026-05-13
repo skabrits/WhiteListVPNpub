@@ -129,12 +129,15 @@ def unique_clients(*clients):
     out = []
     seen = set()
     for c in clients:
+        if c is None or not hasattr(c, "limiter"):
+            continue
         if id(c) not in seen:
             out.append(c)
             seen.add(id(c))
     return tuple(out)
 
 def aggregate_webdav(*clients: WebDAVClient) -> dict:
+    clients = tuple(c for c in clients if c is not None and hasattr(c, "limiter"))
     snaps = [c.limiter.snapshot() for c in clients]
     if not snaps:
         return {}
@@ -574,7 +577,7 @@ async def amain() -> None:
         asyncio.create_task(proxy.incoming_loop(), name="relay-to-local")
         asyncio.create_task(proxy.status_loop(), name="local-status")
         server = await asyncio.start_server(proxy.handle_client, args.host, args.port, backlog=int_env("YD_PROXY_BACKLOG", 256))
-        total_rps = sum(getattr(c.limiter, "configured_rps", 0.0) for c in clients)
+        total_rps = sum(getattr(getattr(c, "limiter", None), "configured_rps", 0.0) for c in clients)
         logging.info(
             "started on %s:%s run=%s base=%s transport=pack-log rps=%.2f lazy_connect=%s data_lane(write/read)=%s/%s extra_write=%s",
             args.host, args.port, run, base, total_rps, bool_env("YD_LAZY_CONNECT_200", True), write_backend, read_backend, "yes" if extra_write is not None else "no",

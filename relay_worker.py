@@ -101,12 +101,15 @@ def unique_clients(*clients):
     out = []
     seen = set()
     for c in clients:
+        if c is None or not hasattr(c, "limiter"):
+            continue
         if id(c) not in seen:
             out.append(c)
             seen.add(id(c))
     return tuple(out)
 
 def aggregate_webdav(*clients: WebDAVClient) -> dict:
+    clients = tuple(c for c in clients if c is not None and hasattr(c, "limiter"))
     snaps = [c.limiter.snapshot() for c in clients]
     if not snaps:
         return {}
@@ -1096,7 +1099,7 @@ async def amain() -> None:
         status_ref.delegate = relay
         status_ref.phase = "running"
         status_ref.message = "relay is running"
-        total_rps = sum(getattr(c.limiter, "configured_rps", 0.0) for c in clients)
+        total_rps = sum(getattr(getattr(c, "limiter", None), "configured_rps", 0.0) for c in clients)
         logging.info(
             "started run=%s base=%s transport=pack-log rps=%.2f max_streams=%s data_lane(write/read)=%s/%s extra_write=%s",
             run, base, total_rps, relay.max_streams, write_backend, read_backend, "yes" if extra_write is not None else "no",
