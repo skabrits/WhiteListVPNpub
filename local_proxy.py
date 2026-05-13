@@ -50,8 +50,10 @@ from yd_transport import (
     maybe_autotune_webdav,
     maybe_autotune_rest,
     choose_data_write_backend,
+    choose_data_read_backend,
     autotune_snapshot,
     apply_autotune_lane_policy,
+    apply_autotune_lane_policy_v74,
     per_process_rps,
     run_name,
     setup_logging,
@@ -115,7 +117,7 @@ def data_lane_backend(kind: str) -> str:
     raw = (
         os.getenv(f"YD_DATA_LANE_{kind.upper()}_BACKEND")
         or os.getenv("YD_DATA_LANE_BACKEND")
-        or ("auto" if kind == "write" else "webdav")
+        or ("auto" if (kind == "write" or bool_env("YD_DATA_LANE_READ_AUTOTUNE", True)) else "webdav")
     ).strip().lower()
     if raw not in {"auto", "webdav", "rest", "extra-rest"}:
         logging.warning("unknown YD_DATA_LANE_%s_BACKEND=%r; using auto", kind.upper(), raw)
@@ -151,6 +153,7 @@ class LocalProxy:
     def __init__(self, to_relay: PackWriter, from_relay: PackReader, *, run: str, base: str, webdav_clients: tuple[WebDAVClient, ...] = ()) -> None:
         self.to_relay = to_relay
         self.from_relay = from_relay
+        self.reassembler = StreamReassembler("relay_to_local")
         self.run = run
         self.base = base
         self.next_sid = random.randint(1, 2**40)
@@ -168,7 +171,6 @@ class LocalProxy:
         self.closed_recent: list[dict] = []
         self.status_interval = float_env("YD_STATUS_INTERVAL", 5.0)
         self.webdav_clients = webdav_clients
-        self.reassembler = StreamReassembler("relay_to_local")
 
     def alloc(self, writer: asyncio.StreamWriter) -> ClientStream:
         self.next_sid += 1
@@ -292,23 +294,21 @@ class LocalProxy:
                             await self.close_stream(st, notify=False, reason="client-write-failed")
                     elif frame.typ == FT_EOF:
                         st.opened.set()
-                        await self.close_stream(st, notify=False, reason="remote-eof", purge_pending=False)
+                        await self.close_stream(st, notify=False, reason="remote-eof")
                     elif frame.typ == FT_CLOSE:
                         st.opened.set()
-                        await self.close_stream(st, notify=False, reason="remote-close", purge_pending=False)
+                        await self.close_stream(st, notify=False, reason="remote-close")
 
-    async def close_stream(self, st: ClientStream, *, notify: bool, reason: str = "finished", purge_pending: bool = True) -> None:
+    async def close_stream(self, st: ClientStream, *, notify: bool, reason: str = "finished") -> None:
         if st.closed:
             return
         st.closed = True
         st.close_reason = reason
         st.state = "closed"
         self.closed_total += 1
-        removed = 0
-        if purge_pending:
-            removed = await self.to_relay.cancel_stream(st.sid)
-            if removed:
-                logging.debug("sid=%s dropped %d stale outgoing frames before close", st.sid, removed)
+        removed = await self.to_relay.cancel_stream(st.sid)
+        if removed:
+            logging.debug("sid=%s dropped %d stale outgoing frames before close", st.sid, removed)
         if notify:
             await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
             self.frames_to_relay += 1
@@ -384,7 +384,6 @@ class LocalProxy:
             else:
                 await self.send_client_data(st, initial)
 
-        purge_pending_on_close = True
         try:
             while not st.closed:
                 data = await reader.read(int_env("YD_SOCKET_READ", 262144))
@@ -393,15 +392,7 @@ class LocalProxy:
                     # a useful half-close.  Tell relay to stop upstream reads
                     # immediately; otherwise it can keep receiving TLS/server
                     # data for a stream that local has already removed.
-                    # For plain HTTP, EOF after request body is graceful: queued
-                    # request DATA must be allowed to drain before FT_EOF, not
-                    # scheduled for stale-stream purge.
-                    if st.mode == "CONNECT":
-                        await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
-                        purge_pending_on_close = True
-                    else:
-                        await self.to_relay.send(FT_EOF, st.sid, priority=0)
-                        purge_pending_on_close = False
+                    await self.to_relay.send(FT_CLOSE if st.mode == "CONNECT" else FT_EOF, st.sid, priority=0)
                     self.frames_to_relay += 1
                     return
                 await self.send_client_data(st, data)
@@ -409,9 +400,8 @@ class LocalProxy:
             logging.debug("client read failed sid=%s: %r", st.sid, exc)
             await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
             self.frames_to_relay += 1
-            purge_pending_on_close = True
         finally:
-            await self.close_stream(st, notify=False, reason="client-closed", purge_pending=purge_pending_on_close)
+            await self.close_stream(st, notify=False, reason="client-closed")
 
     def data_priority(self, st: ClientStream) -> int:
         if st.client_frames < int_env("YD_BOOTSTRAP_FRAMES", 6) and st.client_bytes < int_env("YD_BOOTSTRAP_BYTES", 16 * 1024):
@@ -510,7 +500,7 @@ async def amain() -> None:
         rest_read = None
         if rest_available and write_backend_requested in {"auto", "rest", "extra-rest"}:
             rest_write = await stack.enter_async_context(RestDiskClient.from_env(timeout=float_env("YD_REST_TIMEOUT", float_env("YD_WEBDAV_TIMEOUT", 180.0)), rps=float_env("YD_REST_DATA_WRITE_RPS", directional_rps("write")), name="local-rest-write-probe"))
-        if rest_available and (read_backend_requested == "rest" or write_backend_requested in {"auto", "rest", "extra-rest"}):
+        if rest_available and (read_backend_requested in {"auto", "rest", "extra-rest"} or write_backend_requested in {"auto", "rest", "extra-rest"}):
             rest_read = await stack.enter_async_context(RestDiskClient.from_env(timeout=float_env("YD_REST_TIMEOUT", float_env("YD_WEBDAV_TIMEOUT", 180.0)), rps=float_env("YD_REST_DATA_READ_RPS", directional_rps("read")), name="local-rest-read"))
 
         data_write = dav_write
@@ -526,16 +516,20 @@ async def amain() -> None:
         if rest_write is not None and write_backend_requested in {"auto", "rest", "extra-rest"}:
             await maybe_autotune_rest(rest_write, f"{base.rstrip('/')}/runs/{run}/_bench", role="local")
         write_backend = choose_data_write_backend(write_backend_requested, rest_available=rest_write is not None, role="local")
-        apply_autotune_lane_policy(write_backend, role="local")
+        read_backend = choose_data_read_backend(read_backend_requested, rest_available=rest_read is not None, role="local")
+        apply_autotune_lane_policy_v74(write_backend, read_backend, role="local")
         if write_backend == "rest":
             data_write = rest_write or dav_write
         elif write_backend == "extra-rest":
-            extra_write = rest_write
-        if read_backend_requested == "rest":
+            extra_write = rest_write or dav_write
+        if read_backend == "rest":
             data_read = rest_read or dav_read
-        if write_backend == "extra-rest" and rest_read is not None:
-            extra_read = rest_read
-        read_backend = read_backend_requested
+        elif read_backend == "extra-rest":
+            extra_read = rest_read or dav_read
+        elif write_backend == "extra-rest":
+            # Writer may use REST for extra, while this side/peer reads those same
+            # pack objects through WebDAV because REST GET is bad or zero.
+            extra_read = dav_read
 
         if bool_env("YD_PRIORITY_LANES", True):
             for _d in (f"{l2r}/urgent", f"{r2l}/urgent"):
@@ -544,9 +538,11 @@ async def amain() -> None:
                 await dav_write.ensure_dir(_d)
                 if data_write is not dav_write:
                     await data_write.ensure_dir(_d)
-            if extra_write is not None:
+            if extra_write is not None or extra_read is not None:
                 for _d in (f"{l2r}/extra", f"{r2l}/extra"):
-                    await extra_write.ensure_dir(_d)
+                    await dav_write.ensure_dir(_d)
+                    if extra_write is not None and extra_write is not dav_write:
+                        await extra_write.ensure_dir(_d)
         writer_cls = LaneWriter if bool_env("YD_PRIORITY_LANES", True) else PackWriter
         writer_kwargs = {"data_dav": data_write, "extra_dav": extra_write} if writer_cls is LaneWriter else {}
         writer = writer_cls(

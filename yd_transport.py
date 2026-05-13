@@ -46,60 +46,13 @@ FRAME_NAMES = {
 
 AUTOTUNE_RESULT: dict = {}
 
-
-def _set_env_default(name: str, value: object) -> None:
-    """Set a runtime default without overriding a user-provided .env value.
-
-    Set YD_AUTOTUNE_OVERRIDE=1 to let the startup probe replace tunable size/
-    threshold values from .env.  Credentials, paths and safety limits are never
-    changed here.
-    """
-    if bool_env("YD_AUTOTUNE_OVERRIDE", False) or os.getenv(name) is None or os.getenv(name, "").strip() == "":
-        os.environ[name] = str(value)
-
-
-def autotune_snapshot() -> dict:
-    return dict(AUTOTUNE_RESULT)
-
-
-@dataclass(slots=True)
-class Frame:
-    stream_id: int
-    typ: int
-    payload: bytes = b""
-    # Local scheduling metadata. Not serialized into pack files.
-    priority: int = 2
-
-
-
-# Optional per-stream sequencing layer used when multiple physical transfer
-# lanes (urgent/data/extra-rest) may deliver DATA frames out of order.  The
-# wrapper is deliberately inside the frame payload so old pack files remain
-# decodable; unwrapped peers are still accepted as pass-through.
+# Optional per-stream sequencing layer for multi-lane transport.
+# Pack ordering is guaranteed only within a physical lane; when one TCP stream
+# uses urgent/data/extra lanes concurrently, receiver-side reassembly restores
+# strict per-stream DATA order before writing to sockets.
 STREAM_SEQ_MAGIC = b"WDSQ1\0"
-STREAM_SEQ_HDR = struct.Struct("!6sQ")  # magic, per-stream DATA sequence
+STREAM_SEQ_HDR = struct.Struct("!6sQ")
 STREAM_SEQ_OVERHEAD = STREAM_SEQ_HDR.size
-
-
-def bool_env(name: str, default: bool) -> bool:
-    value = os.getenv(name)
-    if value is None:
-        return default
-    return value.strip().lower() not in {"0", "false", "no", "off", ""}
-
-
-def int_env(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-
-
-def float_env(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
 
 
 def stream_reassembly_enabled() -> bool:
@@ -126,14 +79,7 @@ def is_stream_sequence_payload(payload: bytes) -> bool:
 
 
 class StreamReassembler:
-    """Per-stream ordered delivery buffer for DATA crossing multiple lanes.
-
-    Pack lane ordering is only guaranteed inside one lane.  Once DATA for the
-    same stream can travel through WebDAV data and REST extra simultaneously,
-    the receiver must reconstruct the original byte/frame order before writing
-    to the browser or upstream socket.  EOF/CLOSE carry the next DATA sequence
-    number and are released only after all lower DATA sequences were delivered.
-    """
+    """Per-stream ordered delivery buffer for DATA crossing multiple lanes."""
 
     def __init__(self, name: str) -> None:
         self.name = name
@@ -255,6 +201,51 @@ class StreamReassembler:
             "total_overflows": self.total_overflows,
             "last_error": self.last_error,
         }
+
+
+def _set_env_default(name: str, value: object) -> None:
+    """Set a runtime default without overriding a user-provided .env value.
+
+    Set YD_AUTOTUNE_OVERRIDE=1 to let the startup probe replace tunable size/
+    threshold values from .env.  Credentials, paths and safety limits are never
+    changed here.
+    """
+    if bool_env("YD_AUTOTUNE_OVERRIDE", False) or os.getenv(name) is None or os.getenv(name, "").strip() == "":
+        os.environ[name] = str(value)
+
+
+def autotune_snapshot() -> dict:
+    return dict(AUTOTUNE_RESULT)
+
+
+@dataclass(slots=True)
+class Frame:
+    stream_id: int
+    typ: int
+    payload: bytes = b""
+    # Local scheduling metadata. Not serialized into pack files.
+    priority: int = 2
+
+
+def bool_env(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off", ""}
+
+
+def int_env(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def float_env(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
 
 
 def setup_logging(role: str, verbose: bool = False) -> None:
@@ -520,6 +511,15 @@ class WebDAVClient:
             return None
         raise WebDAVError(f"GET {path} -> {resp.status}: {data[:300]!r}")
 
+    async def delete_bytes(self, path: str) -> None:
+        # Safe cleanup after a pack has been decoded.  404 is fine because
+        # cleanup is best-effort and another retry/process may have removed it.
+        resp = await self.request("DELETE", path)
+        text = await resp.text(errors="replace")
+        if resp.status in (200, 202, 204, 404):
+            return
+        raise WebDAVError(f"DELETE {path} -> {resp.status}: {text[:300]}")
+
 
 
 
@@ -677,6 +677,16 @@ class RestDiskClient:
             return None
         raise WebDAVError(f"REST download {disk_path} -> {resp2.status}: {data[:300]!r}")
 
+    async def delete_bytes(self, path: str) -> None:
+        # REST delete.  permanently=true avoids filling Trash with transient
+        # transport packs.
+        disk_path = self.disk_path(path)
+        resp = await self._request("DELETE", "/resources", params={"path": disk_path, "permanently": "true"})
+        text = await resp.text(errors="replace")
+        if resp.status in (200, 202, 204, 404):
+            return
+        raise WebDAVError(f"REST delete {disk_path} -> {resp.status}: {text[:300]}")
+
     def snapshot(self) -> dict:
         out = self.limiter.snapshot()
         out["backend"] = "rest"
@@ -703,131 +713,81 @@ def _parse_autotune_sizes() -> list[int]:
     return sizes or [64 * 1024, 512 * 1024, 2 * 1024 * 1024]
 
 
-def _round_probe_size(n: int) -> int:
-    quantum = max(1024, int_env("YD_AUTOTUNE_PROBE_SIZE_QUANTUM", 4096))
-    n = max(int_env("YD_AUTOTUNE_MIN_TEST_BYTES", 16 * 1024), int(n))
-    return max(4096, (n // quantum) * quantum)
-
-
-def _adaptive_probe_size(nominal_size: int, results: list[dict], *, transport: str) -> tuple[int, str]:
-    """Cap or skip the next startup probe using speed measured by earlier probes.
-
-    The old fixed 64 KiB / 512 KiB / 2 MiB sequence was painful on bad WebDAV
-    links: at 15 KiB/s the third PUT alone takes more than two minutes.  The
-    first successful probes already tell us the order of magnitude, so the next
-    payload is allowed to shrink to a size that should finish within the
-    configured time budget.  If that would not test anything larger than the
-    previous probe, we skip it instead of repeating a slow upload.
-    """
-    if not results or not bool_env("YD_AUTOTUNE_ADAPTIVE_PROBES", True):
-        return nominal_size, "nominal"
-    good = [r for r in results if r.get("ok") and r.get("put_bps", 0) > 0]
-    if not good:
-        return nominal_size, "nominal"
-    # PUT is the expensive / blocking side for Yandex Disk packet transport.
-    observed_put_bps = min(float(r.get("put_bps") or 0.0) for r in good)
-    observed_get_bps = min(float(r.get("get_bps") or observed_put_bps) for r in good)
-    observed_bps = max(1.0, min(observed_put_bps, observed_get_bps or observed_put_bps))
-    max_s = max(2.0, float_env(f"YD_{transport.upper()}_AUTOTUNE_MAX_PROBE_SECONDS", float_env("YD_AUTOTUNE_MAX_PROBE_SECONDS", 50.0)))
-    estimated_s = nominal_size / observed_bps
-    if estimated_s <= max_s:
-        return nominal_size, "nominal"
-    adjusted = min(nominal_size, _round_probe_size(int(observed_bps * max_s)))
-    last_size = max(int(r.get("size") or 0) for r in good)
-    min_growth = max(1.0, float_env("YD_AUTOTUNE_MIN_PROBE_GROWTH", 1.50))
-    if adjusted <= int(last_size * min_growth):
-        return 0, f"skip: estimated {estimated_s:.1f}s exceeds {max_s:.1f}s and adaptive size {adjusted} is not meaningfully larger than previous {last_size}"
-    return adjusted, f"adapted from {nominal_size} to {adjusted}: estimated {estimated_s:.1f}s exceeds {max_s:.1f}s"
-
-
-def _choose_pack_bytes(best_put_bps: float, best_get_bps: float, probe_results: Optional[list[dict]] = None, *, transport: str = "webdav") -> int:
-    """Choose runtime pack size from actual autotune measurements.
-
-    WebDAV stays conservative and candidate-based: if the largest safe measured
-    WebDAV object is 512 KiB, keep 512 KiB.  REST is different: it is used for
-    bulk DATA, usually has much lower per-object overhead, and the startup probe
-    may stop at 2 MiB even though a 50s budget says a larger object is safe.
-    Therefore REST may extrapolate from measured PUT throughput to a runtime
-    pack that should still fit within the same time budget.  This is not a
-    hardcoded 5 MiB floor; it is derived from measured bytes/sec and clamped by
-    REST-specific caps.
-    """
-    cap = int_env(f"YD_{transport.upper()}_AUTOTUNE_MAX_PACK_BYTES", int_env("YD_AUTOTUNE_MAX_PACK_BYTES", 32 * 1024 * 1024))
-    # Optional manual override only.  Default 0 means: no artificial floor.
-    configured_floor = max(0, int_env("YD_AUTOTUNE_MIN_PACK_BYTES", 0))
-    buckets = [64*1024, 128*1024, 256*1024, 512*1024, 1024*1024, 2*1024*1024, 4*1024*1024, 8*1024*1024, 16*1024*1024, 32*1024*1024]
-
-    good: list[dict] = []
-    if probe_results:
-        for r in probe_results:
-            if r.get("ok") and int(r.get("size") or 0) > 0:
-                put_bps = float(r.get("put_bps") or 0.0)
-                get_bps = float(r.get("get_bps") or put_bps or 0.0)
-                score = min(put_bps, get_bps or put_bps)
-                if score > 0:
-                    rr = dict(r)
-                    rr["_score_bps"] = score
-                    good.append(rr)
-
-    if good:
-        # Keep the measured winner, but prefer a larger measured object if its
-        # score is close.  This captures the WebDAV per-object overhead without
-        # hardcoding any specific packet size.
-        best_score = max(float(r["_score_bps"]) for r in good)
-        tolerance = max(0.10, min(1.0, float_env("YD_AUTOTUNE_PACK_SCORE_TOLERANCE", 0.85)))
-        max_probe_s = max(2.0, float_env(f"YD_{transport.upper()}_AUTOTUNE_MAX_PROBE_SECONDS", float_env("YD_AUTOTUNE_MAX_PROBE_SECONDS", 50.0)))
-        candidates = []
-        for r in good:
-            size = int(r.get("size") or 0)
-            if size > cap:
-                continue
-            # A completed probe that exceeded the budget should not become the
-            # default packet size unless the operator explicitly raises budget.
-            if max(float(r.get("put_s") or 0.0), float(r.get("get_s") or 0.0)) > max_probe_s * 1.15:
-                continue
-            if float(r["_score_bps"]) >= best_score * tolerance:
-                candidates.append(r)
-        if not candidates:
-            candidates = [r for r in good if int(r.get("size") or 0) <= cap]
-        if candidates:
-            chosen = max(int(r.get("size") or 0) for r in candidates)
-            if transport.lower() == "rest" and bool_env("YD_REST_AUTOTUNE_EXTRAPOLATE_PACK", True):
-                # Use the same measured throughput that made REST win over
-                # WebDAV.  If REST can upload ~0.12 MiB/s and the allowed probe
-                # budget is 50s, a ~5 MiB runtime pack is reasonable; if REST is
-                # slower, the value shrinks automatically.
-                max_probe_s = max(2.0, float_env("YD_REST_AUTOTUNE_MAX_PROBE_SECONDS", float_env("YD_AUTOTUNE_MAX_PROBE_SECONDS", 50.0)))
-                target_fraction = max(0.10, min(1.0, float_env("YD_REST_AUTOTUNE_RUNTIME_PACK_FRACTION", 0.90)))
-                extrapolated = _round_probe_size(int(max(float(r.get("put_bps") or 0.0) for r in good) * max_probe_s * target_fraction))
-                min_growth = max(1.0, float_env("YD_REST_AUTOTUNE_EXTRAPOLATE_MIN_GROWTH", 1.50))
-                if extrapolated >= int(chosen * min_growth):
-                    chosen = extrapolated
-            if configured_floor:
-                chosen = max(configured_floor, chosen)
-            return min(cap, max(buckets[0], chosen))
-
-    # Fallback for old call sites / failed partial probes: estimate from speed.
-    # This is deliberately not allowed to impose a 512 KiB floor.
+def _choose_pack_bytes(best_put_bps: float, best_get_bps: float) -> int:
+    cap = int_env("YD_AUTOTUNE_MAX_PACK_BYTES", 32 * 1024 * 1024)
+    floor = int_env("YD_AUTOTUNE_MIN_PACK_BYTES", 512 * 1024)
+    # Choose a pack that should take roughly 1-2 seconds or less on the slower
+    # direction.  Large packs are fine if WebDAV PUT is fast; they reduce object
+    # count and therefore 429/HOL pressure.
     bps = max(1.0, min(best_put_bps or 0.0, best_get_bps or best_put_bps or 0.0))
-    target_s = max(0.25, min(60.0, float_env("YD_AUTOTUNE_TARGET_PACK_SECONDS", 1.5)))
+    target_s = max(0.25, min(3.0, float_env("YD_AUTOTUNE_TARGET_PACK_SECONDS", 1.5)))
     raw = int(bps * target_s)
+    # Round to a power-of-two-ish bucket for stable behaviour.
+    buckets = [512*1024, 1024*1024, 2*1024*1024, 4*1024*1024, 8*1024*1024, 16*1024*1024, 32*1024*1024]
     chosen = buckets[0]
     for b in buckets:
         if b <= raw:
             chosen = b
-    if configured_floor:
-        chosen = max(configured_floor, chosen)
-    return min(cap, chosen)
+    return max(floor, min(cap, chosen))
+
+
+
+class AutotuneProbeTimeout(RuntimeError):
+    pass
+
+
+def _round_autotune_size(n: int) -> int:
+    if n <= 64 * 1024:
+        return max(4096, n)
+    step = 64 * 1024
+    return max(4096, (int(n) // step) * step)
+
+
+def _autotune_probe_budget(transport: str) -> tuple[float, float]:
+    t = transport.upper()
+    max_s = max(1.0, float_env(f"YD_{t}_AUTOTUNE_MAX_PROBE_SECONDS", float_env("YD_AUTOTUNE_MAX_PROBE_SECONDS", 50.0)))
+    hard_s = max(max_s, float_env(f"YD_{t}_AUTOTUNE_PROBE_HARD_TIMEOUT_S", float_env("YD_AUTOTUNE_PROBE_HARD_TIMEOUT_S", 60.0)))
+    return max_s, hard_s
+
+
+def _adaptive_probe_size(nominal_size: int, results: list[dict], *, transport: str) -> tuple[Optional[int], str]:
+    """Shrink/skip too-slow probes using already measured PUT speed.
+
+    The useful budget is 50s by default.  This lets the 512 KiB WebDAV probe
+    finish at ~10--15 KiB/s, but prevents the old 2 MiB probe from running for
+    minutes.  It is advisory; the actual PUT/GET call is also protected by a
+    hard timeout.
+    """
+    if not bool_env("YD_AUTOTUNE_ADAPTIVE_PROBES", True):
+        return int(nominal_size), "nominal"
+    good = [r for r in results if r.get("ok") and r.get("put_bps")]
+    if not good:
+        return int(nominal_size), "nominal"
+    max_s, _hard_s = _autotune_probe_budget(transport)
+    last = good[-1]
+    bps = float(last.get("put_bps") or 0.0)
+    if bps <= 0:
+        return int(nominal_size), "nominal"
+    estimated = int(nominal_size) / bps
+    if estimated <= max_s:
+        return int(nominal_size), "nominal"
+    fraction = max(0.10, min(1.0, float_env("YD_AUTOTUNE_ADAPTIVE_PROBE_FRACTION", 0.90)))
+    adaptive = min(int(nominal_size), _round_autotune_size(int(bps * max_s * fraction)))
+    prev_size = max(int(r.get("size") or 0) for r in good)
+    min_growth = max(1.0, float_env("YD_AUTOTUNE_MIN_PROBE_GROWTH", 1.50))
+    if adaptive <= int(prev_size * min_growth):
+        return None, f"skip: estimated {estimated:.1f}s exceeds {max_s:.1f}s and adaptive size {adaptive} is not meaningfully larger than previous {prev_size}"
+    adaptive = max(4096, adaptive)
+    return adaptive, f"adaptive: estimated {estimated:.1f}s exceeds {max_s:.1f}s; using {adaptive}"
 
 
 async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str) -> dict:
     """Run startup WebDAV throughput probes and set sane runtime defaults.
 
-    The probe intentionally has no artificial global timeout.  If WebDAV is
-    slow or stuck, the process must show exactly where it is instead of
-    silently giving up and continuing with misleading defaults.  Progress is
-    published to AUTOTUNE_RESULT and logged periodically while each WebDAV
-    operation is in flight.  Explicit .env values still win unless
+    Probes are adaptive and time-budgeted.  By default, a useful probe may run
+    up to 50s, while each actual PUT/GET has a hard timeout of 60s.  This keeps
+    the important 512 KiB WebDAV probe but skips the old multi-minute 2 MiB
+    death-probe on very slow links.  Explicit .env values still win unless
     YD_AUTOTUNE_OVERRIDE=1.
     """
     enabled = bool_env("YD_STARTUP_AUTOTUNE", bool_env("YD_AUTOTUNE", True))
@@ -838,7 +798,7 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
 
     verbose = bool_env("YD_AUTOTUNE_VERBOSE", True)
     progress_interval = max(0.5, float_env("YD_AUTOTUNE_PROGRESS_INTERVAL", 2.0))
-    hard_timeout_s = max(5.0, float_env("YD_WEBDAV_AUTOTUNE_PROBE_HARD_TIMEOUT_S", float_env("YD_AUTOTUNE_PROBE_HARD_TIMEOUT_S", 60.0)))
+    max_probe_s, hard_timeout_s = _autotune_probe_budget("webdav")
 
     async def _progress(label: str, awaitable, *, timeout: Optional[float] = None):
         task = asyncio.create_task(awaitable)
@@ -859,7 +819,7 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
                     await task
                 except BaseException:
                     pass
-                raise TimeoutError(f"{label} exceeded {timeout:.1f}s")
+                raise AutotuneProbeTimeout(f"{label} exceeded {timeout:.1f}s")
             if verbose and elapsed - last_log >= progress_interval:
                 logging.info("autotune %s: still %s after %.1fs", role, label, elapsed)
                 last_log = elapsed
@@ -878,6 +838,7 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
             "phase": "starting",
             "bench_dir": bench_dir2,
             "started_at": time.time(),
+            "max_probe_seconds": max_probe_s,
             "hard_timeout_s": hard_timeout_s,
         })
         logging.info("autotune %s: starting, bench_dir=%s", role, bench_dir2)
@@ -885,23 +846,17 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
         sizes = _parse_autotune_sizes()
         AUTOTUNE_RESULT.update({"sizes": sizes, "total_probes": len(sizes)})
         results: list[dict] = []
+        skipped_probes: list[dict] = []
         pattern = b"0123456789abcdef"
-        skipped: list[dict] = []
         for idx, nominal_size in enumerate(sizes):
-            size, sizing_reason = _adaptive_probe_size(nominal_size, results, transport="webdav")
-            if size <= 0:
-                skipped_i = {"nominal_size": nominal_size, "reason": sizing_reason}
-                skipped.append(skipped_i)
-                AUTOTUNE_RESULT.update({
-                    "phase": "probe-skipped",
-                    "current_probe": idx + 1,
-                    "total_probes": len(sizes),
-                    "current_size": nominal_size,
-                    "skipped_probes": list(skipped),
-                    "last_progress_at": time.time(),
-                })
-                logging.warning("autotune %s: skipping probe %s/%s nominal_size=%s: %s", role, idx + 1, len(sizes), nominal_size, sizing_reason)
+            adjusted_size, sizing_reason = _adaptive_probe_size(nominal_size, results, transport="webdav")
+            if adjusted_size is None:
+                skipped = {"nominal_size": nominal_size, "reason": sizing_reason}
+                skipped_probes.append(skipped)
+                AUTOTUNE_RESULT.update({"phase": "probe-skipped", "skipped_probes": skipped_probes, "current_probe": idx + 1, "total_probes": len(sizes), "nominal_size": nominal_size})
+                logging.info("autotune %s: skip probe %s/%s nominal_size=%s: %s", role, idx + 1, len(sizes), nominal_size, sizing_reason)
                 continue
+            size = int(adjusted_size)
             data = (pattern * ((size // len(pattern)) + 1))[:size]
             path = f"{bench_dir2}/{idx:02d}-{size}.bin"
             AUTOTUNE_RESULT.update({
@@ -912,18 +867,28 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
                 "current_size": size,
                 "current_path": path,
                 "probe_sizing_reason": sizing_reason,
-                "skipped_probes": list(skipped),
+                "skipped_probes": skipped_probes,
+                "max_probe_seconds": max_probe_s,
+                "hard_timeout_s": hard_timeout_s,
                 "last_progress_at": time.time(),
             })
-            logging.info("autotune %s: probe %s/%s nominal_size=%s actual_size=%s path=%s (%s)", role, idx + 1, len(sizes), nominal_size, size, path, sizing_reason)
+            logging.info("autotune %s: probe %s/%s nominal_size=%s size=%s path=%s reason=%s", role, idx + 1, len(sizes), nominal_size, size, path, sizing_reason)
             put_t0 = time.monotonic()
-            await _progress(f"PUT probe {idx + 1}/{len(sizes)} size={size}", dav.put_bytes(path, data), timeout=hard_timeout_s)
-            put_s = max(0.001, time.monotonic() - put_t0)
-            logging.info("autotune %s: PUT size=%s done in %.3fs (%.2f MiB/s)", role, size, put_s, size / put_s / (1024 * 1024))
-            get_t0 = time.monotonic()
-            got = await _progress(f"GET probe {idx + 1}/{len(sizes)} size={size}", dav.try_get_bytes(path), timeout=hard_timeout_s)
-            get_s = max(0.001, time.monotonic() - get_t0)
-            ok = got == data
+            try:
+                await _progress(f"PUT probe {idx + 1}/{len(sizes)} size={size}", dav.put_bytes(path, data), timeout=hard_timeout_s)
+                put_s = max(0.001, time.monotonic() - put_t0)
+                logging.info("autotune %s: PUT size=%s done in %.3fs (%.2f MiB/s)", role, size, put_s, size / put_s / (1024 * 1024))
+                get_t0 = time.monotonic()
+                got = await _progress(f"GET probe {idx + 1}/{len(sizes)} size={size}", dav.try_get_bytes(path), timeout=hard_timeout_s)
+                get_s = max(0.001, time.monotonic() - get_t0)
+                ok = got == data
+            except AutotuneProbeTimeout as exc:
+                elapsed = max(0.001, time.monotonic() - put_t0)
+                result_i = {"size": size, "nominal_size": nominal_size, "sizing_reason": sizing_reason, "ok": False, "timed_out": True, "timeout_s": hard_timeout_s, "elapsed_s": elapsed, "error": str(exc), "put_s": elapsed, "get_s": 0.0, "put_bps": size / elapsed, "get_bps": 0.0}
+                results.append(result_i)
+                AUTOTUNE_RESULT.update({"completed_probes": len(results), "last_probe": result_i, "phase": "probe-timeout"})
+                logging.warning("autotune %s: probe timed out: %s", role, exc)
+                break
             result_i = {
                 "size": size,
                 "nominal_size": nominal_size,
@@ -939,6 +904,7 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
                 "completed_probes": len(results),
                 "last_probe": result_i,
                 "phase": "probe-done",
+                "skipped_probes": skipped_probes,
             })
             logging.info("autotune %s: GET size=%s done in %.3fs (%.2f MiB/s), ok=%s", role, size, get_s, size / get_s / (1024 * 1024), ok)
             if not ok:
@@ -951,7 +917,7 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
         best_put = max(r["put_bps"] for r in good)
         best_get = max(r["get_bps"] for r in good)
         med_get_latency = sorted(r["get_s"] for r in good)[len(good)//2]
-        pack_bytes = _choose_pack_bytes(best_put, best_get, good, transport="webdav")
+        pack_bytes = _choose_pack_bytes(best_put, best_get)
         bulk_read = max(256 * 1024, min(pack_bytes, int(pack_bytes * float_env("YD_AUTOTUNE_BULK_READ_PACK_FRACTION", 0.75))))
 
         _set_env_default("YD_MAX_PACK_BYTES", pack_bytes)
@@ -983,15 +949,15 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
             "role": role,
             "duration_s": time.monotonic() - start,
             "sizes": sizes,
-            "completed_probes": len(results),
-            "skipped_probes": skipped,
             "best_put_mib_s": best_put / (1024 * 1024),
             "best_get_mib_s": best_get / (1024 * 1024),
             "median_get_s": med_get_latency,
             "chosen_pack_bytes": pack_bytes,
             "chosen_bulk_read_bytes": bulk_read,
             "429_seen": dav.limiter.total_429,
+            "max_probe_seconds": max_probe_s,
             "hard_timeout_s": hard_timeout_s,
+            "skipped_probes": skipped_probes,
         }
         AUTOTUNE_RESULT.update(result)
         logging.info(
@@ -1029,7 +995,7 @@ async def maybe_autotune_rest(rest: RestDiskClient, bench_dir: str, *, role: str
 
     verbose = bool_env("YD_AUTOTUNE_VERBOSE", True)
     progress_interval = max(0.5, float_env("YD_AUTOTUNE_PROGRESS_INTERVAL", 2.0))
-    hard_timeout_s = max(5.0, float_env("YD_REST_AUTOTUNE_PROBE_HARD_TIMEOUT_S", float_env("YD_AUTOTUNE_PROBE_HARD_TIMEOUT_S", 60.0)))
+    max_probe_s, hard_timeout_s = _autotune_probe_budget("rest")
 
     async def _progress(label: str, awaitable, *, timeout: Optional[float] = None):
         task = asyncio.create_task(awaitable)
@@ -1053,7 +1019,7 @@ async def maybe_autotune_rest(rest: RestDiskClient, bench_dir: str, *, role: str
                     await task
                 except BaseException:
                     pass
-                raise TimeoutError(f"{label} exceeded {timeout:.1f}s")
+                raise AutotuneProbeTimeout(f"{label} exceeded {timeout:.1f}s")
             if verbose and elapsed - last_log >= progress_interval:
                 logging.info("autotune %s/rest: still %s after %.1fs", role, label, elapsed)
                 last_log = elapsed
@@ -1073,6 +1039,7 @@ async def maybe_autotune_rest(rest: RestDiskClient, bench_dir: str, *, role: str
             "phase": "starting",
             "bench_dir": bench_dir2,
             "started_at": time.time(),
+            "max_probe_seconds": max_probe_s,
             "hard_timeout_s": hard_timeout_s,
         }
         AUTOTUNE_RESULT["rest"] = state
@@ -1081,24 +1048,18 @@ async def maybe_autotune_rest(rest: RestDiskClient, bench_dir: str, *, role: str
         sizes = _parse_autotune_sizes()
         state.update({"sizes": sizes, "total_probes": len(sizes)})
         results: list[dict] = []
-        skipped: list[dict] = []
+        skipped_probes: list[dict] = []
         pattern = b"rest-probe-0123456789abcdef"
         for idx, nominal_size in enumerate(sizes):
-            size, sizing_reason = _adaptive_probe_size(nominal_size, results, transport="rest")
-            if size <= 0:
-                skipped_i = {"nominal_size": nominal_size, "reason": sizing_reason}
-                skipped.append(skipped_i)
-                state.update({
-                    "phase": "probe-skipped",
-                    "current_probe": idx + 1,
-                    "total_probes": len(sizes),
-                    "current_size": nominal_size,
-                    "skipped_probes": list(skipped),
-                    "last_progress_at": time.time(),
-                })
+            adjusted_size, sizing_reason = _adaptive_probe_size(nominal_size, results, transport="rest")
+            if adjusted_size is None:
+                skipped = {"nominal_size": nominal_size, "reason": sizing_reason}
+                skipped_probes.append(skipped)
+                state.update({"phase": "probe-skipped", "skipped_probes": skipped_probes, "current_probe": idx + 1, "total_probes": len(sizes), "nominal_size": nominal_size})
                 AUTOTUNE_RESULT["rest"] = dict(state)
-                logging.warning("autotune %s/rest: skipping probe %s/%s nominal_size=%s: %s", role, idx + 1, len(sizes), nominal_size, sizing_reason)
+                logging.info("autotune %s/rest: skip probe %s/%s nominal_size=%s: %s", role, idx + 1, len(sizes), nominal_size, sizing_reason)
                 continue
+            size = int(adjusted_size)
             data = (pattern * ((size // len(pattern)) + 1))[:size]
             path = f"{bench_dir2}/{idx:02d}-{size}.bin"
             state.update({
@@ -1109,22 +1070,33 @@ async def maybe_autotune_rest(rest: RestDiskClient, bench_dir: str, *, role: str
                 "current_size": size,
                 "current_path": path,
                 "probe_sizing_reason": sizing_reason,
-                "skipped_probes": list(skipped),
+                "skipped_probes": skipped_probes,
+                "max_probe_seconds": max_probe_s,
+                "hard_timeout_s": hard_timeout_s,
                 "last_progress_at": time.time(),
             })
             AUTOTUNE_RESULT["rest"] = dict(state)
-            logging.info("autotune %s/rest: probe %s/%s nominal_size=%s actual_size=%s path=%s (%s)", role, idx + 1, len(sizes), nominal_size, size, path, sizing_reason)
+            logging.info("autotune %s/rest: probe %s/%s nominal_size=%s size=%s path=%s reason=%s", role, idx + 1, len(sizes), nominal_size, size, path, sizing_reason)
             put_t0 = time.monotonic()
-            await _progress(f"REST PUT probe {idx + 1}/{len(sizes)} size={size}", rest.put_bytes(path, data), timeout=hard_timeout_s)
-            put_s = max(0.001, time.monotonic() - put_t0)
-            logging.info("autotune %s/rest: PUT size=%s done in %.3fs (%.2f MiB/s)", role, size, put_s, size / put_s / (1024 * 1024))
-            get_t0 = time.monotonic()
-            got = await _progress(f"REST GET probe {idx + 1}/{len(sizes)} size={size}", rest.try_get_bytes(path), timeout=hard_timeout_s)
-            get_s = max(0.001, time.monotonic() - get_t0)
-            ok = got == data
+            try:
+                await _progress(f"REST PUT probe {idx + 1}/{len(sizes)} size={size}", rest.put_bytes(path, data), timeout=hard_timeout_s)
+                put_s = max(0.001, time.monotonic() - put_t0)
+                logging.info("autotune %s/rest: PUT size=%s done in %.3fs (%.2f MiB/s)", role, size, put_s, size / put_s / (1024 * 1024))
+                get_t0 = time.monotonic()
+                got = await _progress(f"REST GET probe {idx + 1}/{len(sizes)} size={size}", rest.try_get_bytes(path), timeout=hard_timeout_s)
+                get_s = max(0.001, time.monotonic() - get_t0)
+                ok = got == data
+            except AutotuneProbeTimeout as exc:
+                elapsed = max(0.001, time.monotonic() - put_t0)
+                result_i = {"size": size, "nominal_size": nominal_size, "sizing_reason": sizing_reason, "ok": False, "timed_out": True, "timeout_s": hard_timeout_s, "elapsed_s": elapsed, "error": str(exc), "put_s": elapsed, "get_s": 0.0, "put_bps": size / elapsed, "get_bps": 0.0}
+                results.append(result_i)
+                state.update({"completed_probes": len(results), "last_probe": result_i, "phase": "probe-timeout", "skipped_probes": skipped_probes})
+                AUTOTUNE_RESULT["rest"] = dict(state)
+                logging.warning("autotune %s/rest: probe timed out: %s", role, exc)
+                break
             result_i = {"size": size, "nominal_size": nominal_size, "sizing_reason": sizing_reason, "ok": ok, "put_s": put_s, "get_s": get_s, "put_bps": size / put_s, "get_bps": size / get_s}
             results.append(result_i)
-            state.update({"completed_probes": len(results), "last_probe": result_i, "phase": "probe-done"})
+            state.update({"completed_probes": len(results), "last_probe": result_i, "phase": "probe-done", "skipped_probes": skipped_probes})
             AUTOTUNE_RESULT["rest"] = dict(state)
             logging.info("autotune %s/rest: GET size=%s done in %.3fs (%.2f MiB/s), ok=%s", role, size, get_s, size / get_s / (1024 * 1024), ok)
             if not ok:
@@ -1137,7 +1109,7 @@ async def maybe_autotune_rest(rest: RestDiskClient, bench_dir: str, *, role: str
             return {}
         best_put = max(r["put_bps"] for r in good)
         best_get = max(r["get_bps"] for r in good)
-        pack_bytes = _choose_pack_bytes(best_put, best_get, good, transport="rest")
+        pack_bytes = _choose_pack_bytes(best_put, best_get)
         bulk_read = max(256 * 1024, min(pack_bytes, int(pack_bytes * float_env("YD_AUTOTUNE_BULK_READ_PACK_FRACTION", 0.75))))
         result = {
             "enabled": True,
@@ -1145,15 +1117,15 @@ async def maybe_autotune_rest(rest: RestDiskClient, bench_dir: str, *, role: str
             "transport": "rest",
             "duration_s": time.monotonic() - start,
             "sizes": sizes,
-            "completed_probes": len(results),
-            "skipped_probes": skipped,
             "best_put_mib_s": best_put / (1024 * 1024),
             "best_get_mib_s": best_get / (1024 * 1024),
             "chosen_pack_bytes": pack_bytes,
             "chosen_bulk_read_bytes": bulk_read,
             "429_seen": rest.limiter.total_429,
             "total_requests": rest.limiter.total_requests,
+            "max_probe_seconds": max_probe_s,
             "hard_timeout_s": hard_timeout_s,
+            "skipped_probes": skipped_probes,
         }
         AUTOTUNE_RESULT["rest"] = result
         logging.info("autotune %s/rest: put=%.2f MiB/s get=%.2f MiB/s pack=%s bulk_read=%s 429=%s", role, result["best_put_mib_s"], result["best_get_mib_s"], pack_bytes, bulk_read, result["429_seen"])
@@ -1197,50 +1169,172 @@ def choose_data_write_backend(requested: str, *, rest_available: bool, role: str
     return "webdav"
 
 
-def _measured_lane_pack(
-    *,
-    env_key: str,
-    measured: int,
-    default_value: int,
-    clamp_env_key: str,
-    ratio_env_key: str = "YD_AUTOTUNE_REST_PACK_CLAMP_RATIO",
-) -> tuple[int, int, bool]:
-    """Return (before, applied, clamped) for an autotuned lane pack.
 
-    v69 only used the measured REST pack when YD_EXTRA_MAX_PACK_BYTES was
-    absent.  That failed with shipped/copied configs containing the old
-    32 MiB value: autotune correctly measured ~2 MiB, but the extra REST lane
-    still emitted huge 5--7+ MiB objects.
+# ---- v74 directional backend policy ---------------------------------------
 
-    This is not a hardcoded packet size.  The cap is derived from the measured
-    successful REST probe.  Manual oversize values can still be kept by setting
-    the clamp flag to 0, but the safe default is to trust autotune.
+def _v74_round_pack_size(n: int) -> int:
+    buckets = [64*1024, 128*1024, 256*1024, 384*1024, 512*1024, 768*1024,
+               1024*1024, 1536*1024, 2*1024*1024, 3*1024*1024, 4*1024*1024,
+               5*1024*1024, 6*1024*1024, 8*1024*1024, 12*1024*1024,
+               16*1024*1024, 24*1024*1024, 32*1024*1024]
+    n = max(64*1024, int(n or 0))
+    best = buckets[0]
+    for b in buckets:
+        if b <= n:
+            best = b
+    return best
+
+
+def _v74_mib_to_bps(mib_s: float) -> float:
+    return max(0.0, float(mib_s or 0.0) * 1024.0 * 1024.0)
+
+
+def _v74_runtime_pack_from_speed(mib_s: float, *, transport: str, direction: str, fallback: int) -> int:
+    bps = _v74_mib_to_bps(mib_s)
+    if bps <= 0:
+        return max(64 * 1024, int(fallback or 0))
+    t = transport.upper()
+    d = direction.upper()
+    budget = max(1.0, float_env(f"YD_{t}_{d}_PACK_BUDGET_SECONDS", float_env(f"YD_{t}_AUTOTUNE_MAX_PROBE_SECONDS", float_env("YD_AUTOTUNE_MAX_PROBE_SECONDS", 50.0))))
+    fraction = max(0.05, min(1.0, float_env(f"YD_{t}_{d}_RUNTIME_PACK_FRACTION", float_env(f"YD_{t}_AUTOTUNE_RUNTIME_PACK_FRACTION", 0.90))))
+    cap = int_env(f"YD_{t}_{d}_MAX_PACK_BYTES", int_env(f"YD_{t}_AUTOTUNE_MAX_PACK_BYTES", int_env("YD_AUTOTUNE_MAX_PACK_BYTES", 32 * 1024 * 1024)))
+    raw = int(bps * budget * fraction)
+    return max(64 * 1024, min(cap, _v74_round_pack_size(raw)))
+
+
+def choose_data_read_backend(requested: str, *, rest_available: bool, role: str = "") -> str:
+    """Return 'webdav', 'rest' or 'extra-rest' for DATA reads.
+
+    v66/v72 auto chose only the write backend from PUT speed, then often used
+    REST for the extra reader as a side effect.  That is wrong when REST PUT is
+    good but REST GET is zero or unstable on local_proxy.  This read policy uses
+    WebDAV GET vs REST GET independently.
     """
-    before = int_env(env_key, default_value)
-    applied = before
-    clamped = False
-    if measured > 0:
-        ratio = max(1.0, float_env(ratio_env_key, 1.25))
-        should_clamp = bool_env(clamp_env_key, bool_env("YD_AUTOTUNE_CLAMP_REST_LANES_ALWAYS", True))
-        if os.getenv(env_key) is None:
-            applied = measured
-            clamped = before != applied
-        elif should_clamp and before > int(measured * ratio):
-            applied = measured
-            clamped = True
-    os.environ[env_key] = str(applied)
-    return before, applied, clamped
+    raw = (requested or "auto").strip().lower()
+    if raw in {"webdav", "rest", "extra-rest"}:
+        AUTOTUNE_RESULT.update({"data_read_backend": raw, "data_read_reason": "explicit"})
+        return raw
+    if raw not in {"auto", ""}:
+        logging.warning("unknown DATA read backend %r; using auto", requested)
+    if not rest_available:
+        AUTOTUNE_RESULT.update({"data_read_backend": "webdav", "data_read_reason": "no_rest_token"})
+        return "webdav"
+    web_get = float(AUTOTUNE_RESULT.get("best_get_mib_s") or 0.0)
+    rest_get = float((AUTOTUNE_RESULT.get("rest") or {}).get("best_get_mib_s") or 0.0)
+    margin = max(1.0, float_env("YD_REST_PREFER_GET_RATIO", 1.15))
+    min_abs = max(0.0, float_env("YD_REST_PREFER_GET_MIN_MIB_S", 0.0))
+    if rest_get > 0 and rest_get >= max(web_get * margin, min_abs):
+        mode = os.getenv("YD_AUTO_REST_READ_MODE", os.getenv("YD_AUTO_REST_MODE", "extra-rest")).strip().lower()
+        if mode not in {"rest", "extra-rest"}:
+            mode = "extra-rest"
+        AUTOTUNE_RESULT.update({
+            "data_read_backend": mode,
+            "data_read_reason": "rest_get_faster",
+            "webdav_get_mib_s": web_get,
+            "rest_get_mib_s": rest_get,
+            "rest_prefer_get_ratio": margin,
+        })
+        logging.info("autotune %s: REST DATA read wins: webdav=%.3f MiB/s rest=%.3f MiB/s mode=%s", role, web_get, rest_get, mode)
+        return mode
+    AUTOTUNE_RESULT.update({
+        "data_read_backend": "webdav",
+        "data_read_reason": "webdav_get_not_slower_or_rest_get_bad",
+        "webdav_get_mib_s": web_get,
+        "rest_get_mib_s": rest_get,
+        "rest_prefer_get_ratio": margin,
+    })
+    logging.info("autotune %s: keeping WebDAV DATA read: webdav=%.3f MiB/s rest=%.3f MiB/s", role, web_get, rest_get)
+    return "webdav"
 
 
-def _cap_env_to_pack(env_key: str, pack_bytes: int) -> int:
-    """Clamp frame/read target env values to the selected pack payload budget."""
-    if pack_bytes <= 0:
-        return int_env(env_key, 0)
-    current = int_env(env_key, pack_bytes)
-    applied = min(current, pack_bytes) if current > 0 else pack_bytes
-    os.environ[env_key] = str(applied)
-    return applied
+def _v74_extra_direction_caps(write_backend: str, read_backend: str) -> dict:
+    at = autotune_snapshot()
+    rest_at = AUTOTUNE_RESULT.get("rest") or {}
+    web_chosen = int(at.get("chosen_pack_bytes") or int_env("YD_MAX_PACK_BYTES", 512 * 1024))
+    rest_chosen = int(rest_at.get("chosen_pack_bytes") or int_env("YD_REST_DATA_MAX_PACK_BYTES", 2 * 1024 * 1024))
+    web_put = float(at.get("best_put_mib_s") or 0.0)
+    web_get = float(at.get("best_get_mib_s") or 0.0)
+    rest_put = float(rest_at.get("best_put_mib_s") or 0.0)
+    rest_get = float(rest_at.get("best_get_mib_s") or 0.0)
 
+    ew = "rest" if (write_backend or "").strip().lower() in {"rest", "extra-rest"} else "webdav"
+    er = "rest" if (read_backend or "").strip().lower() in {"rest", "extra-rest"} else "webdav"
+
+    if ew == "rest":
+        put_cap = _v74_runtime_pack_from_speed(rest_put, transport="rest", direction="put", fallback=rest_chosen)
+    else:
+        put_cap = _v74_runtime_pack_from_speed(web_put, transport="webdav", direction="put", fallback=web_chosen)
+        put_cap = min(put_cap, web_chosen)
+
+    if er == "rest":
+        get_cap = _v74_runtime_pack_from_speed(rest_get, transport="rest", direction="get", fallback=rest_chosen)
+    else:
+        # WebDAV GET may be fast, but if any half of the extra path is WebDAV we
+        # keep objects moderate.  This avoids huge REST-written packs that a
+        # WebDAV-reading local side then has to fetch/hold slowly.
+        get_cap = _v74_runtime_pack_from_speed(web_get, transport="webdav", direction="get", fallback=web_chosen)
+
+    mixed = (ew != er) or ew == "webdav" or er == "webdav"
+    mixed_cap = int_env("YD_EXTRA_MIXED_WEBDAV_MAX_PACK_BYTES", 2 * 1024 * 1024)
+    final = min(put_cap, get_cap)
+    if mixed and bool_env("YD_EXTRA_CAP_WHEN_ANY_WEBDAV", True):
+        final = min(final, mixed_cap)
+    final = max(64 * 1024, final)
+    return {
+        "extra_write_backend": ew,
+        "extra_read_backend": er,
+        "extra_put_cap_bytes": int(put_cap),
+        "extra_get_cap_bytes": int(get_cap),
+        "extra_mixed_backend": bool(mixed),
+        "extra_mixed_cap_bytes": int(mixed_cap),
+        "extra_effective_pack_bytes": int(final),
+        "webdav_put_mib_s": web_put,
+        "webdav_get_mib_s": web_get,
+        "rest_put_mib_s": rest_put,
+        "rest_get_mib_s": rest_get,
+    }
+
+
+def apply_autotune_lane_policy_v74(data_write_backend: str, data_read_backend: str, *, role: str = "") -> None:
+    """Apply directional write/read policy and safe extra pack sizes.
+
+    This wraps the existing write-side policy, then overrides DATA/EXTRA sizing
+    using both PUT and GET results.  Extra pack size is the minimum safe runtime
+    object size across selected write and selected read operations.
+    """
+    # Keep legacy WebDAV slow-PUT clamps and REST write setup.
+    try:
+        apply_autotune_lane_policy(data_write_backend, role=role)
+    except TypeError:
+        apply_autotune_lane_policy(data_write_backend)
+
+    wb = (data_write_backend or "webdav").strip().lower()
+    rb = (data_read_backend or "webdav").strip().lower()
+    caps = _v74_extra_direction_caps(wb, rb)
+    extra_pack = int(caps["extra_effective_pack_bytes"])
+
+    if wb == "rest":
+        os.environ["YD_DATA_MAX_PACK_BYTES"] = str(extra_pack)
+        os.environ["YD_DATA_BULK_FRAME_MAX_BYTES"] = str(extra_pack)
+        os.environ["YD_DATA_BULK_READ_TARGET_BYTES"] = str(max(64 * 1024, min(extra_pack, int(extra_pack * float_env("YD_DATA_BULK_READ_FRACTION", 0.75)))))
+    elif wb == "extra-rest":
+        os.environ["YD_EXTRA_MAX_PACK_BYTES"] = str(extra_pack)
+        os.environ["YD_EXTRA_BULK_FRAME_MAX_BYTES"] = str(extra_pack)
+        os.environ["YD_EXTRA_BULK_READ_TARGET_BYTES"] = str(max(64 * 1024, min(extra_pack, int(extra_pack * float_env("YD_EXTRA_BULK_READ_FRACTION", 0.75)))))
+
+    AUTOTUNE_RESULT.update({
+        "data_write_backend": wb,
+        "data_read_backend": rb,
+        "applied_extra_pack_bytes": extra_pack if wb == "extra-rest" else int_env("YD_EXTRA_MAX_PACK_BYTES", 0),
+        "applied_data_pack_bytes": int_env("YD_DATA_MAX_PACK_BYTES", int_env("YD_MAX_PACK_BYTES", 32 * 1024 * 1024)),
+        **caps,
+    })
+    logging.info(
+        "autotune %s/v74: write=%s read=%s extra_put_cap=%s extra_get_cap=%s mixed=%s applied_extra=%s",
+        role, wb, rb, caps["extra_put_cap_bytes"], caps["extra_get_cap_bytes"], caps["extra_mixed_backend"], extra_pack,
+    )
+
+# ---- end v74 directional backend policy -----------------------------------
 
 def apply_autotune_lane_policy(data_write_backend: str, *, role: str = "") -> None:
     """Apply startup probe results to lane sizes without hiding manual intent.
@@ -1262,59 +1356,46 @@ def apply_autotune_lane_policy(data_write_backend: str, *, role: str = "") -> No
 
     backend = (data_write_backend or "webdav").strip().lower()
     if backend == "rest":
-        # REST data lane is sized from REST autotune, not from stale v56/v66
-        # defaults that may still exist in .env.  The chosen value is measured,
-        # not hardcoded.
+        # REST data lane is sized from REST autotune, not WebDAV autotune.
         rest_at = AUTOTUNE_RESULT.get("rest") or {}
-        rest_chosen = int(rest_at.get("chosen_pack_bytes") or 0)
-        rest_bulk = int(rest_at.get("chosen_bulk_read_bytes") or int_env("YD_REST_DATA_BULK_READ_TARGET_BYTES", 4 * 1024 * 1024))
-        before, applied, clamped = _measured_lane_pack(
-            env_key="YD_DATA_MAX_PACK_BYTES",
-            measured=rest_chosen,
-            default_value=int_env("YD_REST_DATA_MAX_PACK_BYTES", 32 * 1024 * 1024),
-            clamp_env_key="YD_AUTOTUNE_CLAMP_REST_DATA_PACK",
-        )
-        data_frame = _cap_env_to_pack("YD_DATA_BULK_FRAME_MAX_BYTES", applied)
-        os.environ["YD_DATA_BULK_READ_TARGET_BYTES"] = str(min(applied, rest_bulk))
+        rest_chosen = int(rest_at.get("chosen_pack_bytes") or int_env("YD_REST_DATA_MAX_PACK_BYTES", 32 * 1024 * 1024))
+        if os.getenv("YD_DATA_MAX_PACK_BYTES") is None:
+            os.environ["YD_DATA_MAX_PACK_BYTES"] = str(rest_chosen)
+        if os.getenv("YD_DATA_BULK_FRAME_MAX_BYTES") is None:
+            os.environ["YD_DATA_BULK_FRAME_MAX_BYTES"] = str(int_env("YD_DATA_MAX_PACK_BYTES", 32 * 1024 * 1024))
+        if os.getenv("YD_DATA_BULK_READ_TARGET_BYTES") is None:
+            rest_bulk = int(rest_at.get("chosen_bulk_read_bytes") or int_env("YD_REST_DATA_BULK_READ_TARGET_BYTES", 4 * 1024 * 1024))
+            os.environ["YD_DATA_BULK_READ_TARGET_BYTES"] = str(min(int_env("YD_DATA_MAX_PACK_BYTES", 32 * 1024 * 1024), rest_bulk))
         logging.info(
-            "autotune %s: DATA lane uses REST writes; measured_rest_pack=%s configured_before=%s applied_data_pack=%s data_bulk_frame=%s clamped=%s; WebDAV chosen_pack=%s applies only to urgent/control",
-            role, rest_chosen, before, applied, data_frame, clamped, chosen,
+            "autotune %s: DATA lane uses REST writes; data_pack=%s data_bulk_frame=%s, WebDAV chosen_pack=%s applies only to urgent/control",
+            role, os.getenv("YD_DATA_MAX_PACK_BYTES"), os.getenv("YD_DATA_BULK_FRAME_MAX_BYTES"), chosen,
         )
         AUTOTUNE_RESULT.update({
             "data_write_backend": backend,
-            "applied_data_pack_bytes": applied,
-            "configured_data_pack_bytes_before_autotune": before,
-            "data_pack_autotune_clamped": clamped,
+            "applied_data_pack_bytes": int_env("YD_DATA_MAX_PACK_BYTES", 32 * 1024 * 1024),
             "webdav_chosen_pack_bytes": chosen,
         })
         return
 
     if backend == "extra-rest":
         # Three-lane mode: keep normal DATA on WebDAV and let only extra-large
-        # bulk DATA use REST.  v69 bug: if .env copied the old
-        # YD_EXTRA_MAX_PACK_BYTES=33554432 default, autotune never overrode it.
-        # Here the REST extra lane is capped by the measured REST probe unless
-        # explicitly disabled.
+        # bulk packs use REST.  Therefore do NOT set YD_DATA_MAX_PACK_BYTES here.
         rest_at = AUTOTUNE_RESULT.get("rest") or {}
-        rest_chosen = int(rest_at.get("chosen_pack_bytes") or 0)
-        rest_bulk = int(rest_at.get("chosen_bulk_read_bytes") or int_env("YD_REST_DATA_BULK_READ_TARGET_BYTES", 4 * 1024 * 1024))
-        before, applied, clamped = _measured_lane_pack(
-            env_key="YD_EXTRA_MAX_PACK_BYTES",
-            measured=rest_chosen,
-            default_value=int_env("YD_REST_DATA_MAX_PACK_BYTES", 32 * 1024 * 1024),
-            clamp_env_key="YD_AUTOTUNE_CLAMP_EXTRA_PACK",
-        )
-        extra_frame = _cap_env_to_pack("YD_EXTRA_BULK_FRAME_MAX_BYTES", applied)
-        os.environ["YD_EXTRA_BULK_READ_TARGET_BYTES"] = str(min(applied, rest_bulk))
+        rest_chosen = int(rest_at.get("chosen_pack_bytes") or int_env("YD_REST_DATA_MAX_PACK_BYTES", 32 * 1024 * 1024))
+        if os.getenv("YD_EXTRA_MAX_PACK_BYTES") is None:
+            os.environ["YD_EXTRA_MAX_PACK_BYTES"] = str(rest_chosen)
+        if os.getenv("YD_EXTRA_BULK_FRAME_MAX_BYTES") is None:
+            os.environ["YD_EXTRA_BULK_FRAME_MAX_BYTES"] = str(int_env("YD_EXTRA_MAX_PACK_BYTES", 32 * 1024 * 1024))
+        if os.getenv("YD_EXTRA_BULK_READ_TARGET_BYTES") is None:
+            rest_bulk = int(rest_at.get("chosen_bulk_read_bytes") or int_env("YD_REST_DATA_BULK_READ_TARGET_BYTES", 4 * 1024 * 1024))
+            os.environ["YD_EXTRA_BULK_READ_TARGET_BYTES"] = str(min(int_env("YD_EXTRA_MAX_PACK_BYTES", 32 * 1024 * 1024), rest_bulk))
         logging.info(
-            "autotune %s: EXTRA lane uses REST writes; measured_rest_pack=%s configured_before=%s applied_extra_pack=%s extra_bulk_frame=%s clamped=%s; normal WebDAV data_pack=%s",
-            role, rest_chosen, before, applied, extra_frame, clamped, chosen,
+            "autotune %s: preliminary EXTRA lane REST write setup; extra_pack=%s before directional v74 clamp, normal WebDAV data_pack=%s",
+            role, os.getenv("YD_EXTRA_MAX_PACK_BYTES"), chosen,
         )
         AUTOTUNE_RESULT.update({
             "data_write_backend": backend,
-            "applied_extra_pack_bytes": applied,
-            "configured_extra_pack_bytes_before_autotune": before,
-            "extra_pack_autotune_clamped": clamped,
+            "applied_extra_pack_bytes": int_env("YD_EXTRA_MAX_PACK_BYTES", 32 * 1024 * 1024),
             "webdav_chosen_pack_bytes": chosen,
         })
         # Continue to possible WebDAV safety clamp below for the normal data lane.
@@ -1326,28 +1407,26 @@ def apply_autotune_lane_policy(data_write_backend: str, *, role: str = "") -> No
     ratio = max(1.0, float_env("YD_AUTOTUNE_CLAMP_RATIO", 2.0))
     configured = int_env("YD_MAX_PACK_BYTES", 32 * 1024 * 1024)
     slow = put_mib_s > 0 and put_mib_s < slow_threshold
-    always_clamp = bool_env("YD_AUTOTUNE_CLAMP_WEBDAV_ALWAYS", True)
     too_large = configured > int(chosen * ratio)
-    if (slow or always_clamp) and too_large:
+    if slow and too_large:
         os.environ["YD_MAX_PACK_BYTES"] = str(chosen)
         os.environ["YD_BULK_FRAME_MAX_BYTES"] = str(chosen)
         os.environ["YD_BULK_READ_TARGET_BYTES"] = str(max(256 * 1024, min(chosen, int(chosen * float_env("YD_AUTOTUNE_BULK_READ_PACK_FRACTION", 0.75)))))
         os.environ["YD_FOREGROUND_FRAME_BYTES"] = str(max(64 * 1024, min(256 * 1024, chosen // 4)))
-        reason = "slow PUT" if slow else "measured WebDAV pack policy"
         logging.warning(
-            "autotune %s: WebDAV DATA pack clamped from %s to %s (%s, %.3f MiB/s). "
-            "Set YD_AUTOTUNE_SAFETY_CLAMP=0 / YD_AUTOTUNE_CLAMP_WEBDAV_ALWAYS=0 to disable, or use REST extra lane for large packs.",
-            role, configured, chosen, reason, put_mib_s,
+            "autotune %s: WebDAV PUT is slow (%.3f MiB/s); safety-clamped DATA pack from %s to %s. "
+            "Set YD_AUTOTUNE_SAFETY_CLAMP=0 to disable, or use REST data lane for large packs.",
+            role, put_mib_s, configured, chosen,
         )
         AUTOTUNE_RESULT.update({
-            "data_write_backend": backend,
+            "data_write_backend": "webdav",
             "safety_clamped": True,
             "configured_pack_bytes_before_clamp": configured,
             "applied_data_pack_bytes": chosen,
         })
     else:
         AUTOTUNE_RESULT.update({
-            "data_write_backend": backend,
+            "data_write_backend": "webdav",
             "safety_clamped": False,
             "applied_data_pack_bytes": configured,
         })
@@ -1401,13 +1480,7 @@ class PackWriter:
         self.task: Optional[asyncio.Task] = None
         self.total_packs = 0
         self.total_frames = 0
-        # Backward-compatible name: bytes written as pack objects on the
-        # transport, including pack headers.  This is NOT the same as useful
-        # application bytes delivered to the browser/client.
         self.total_bytes = 0
-        self.total_pack_bytes = 0
-        self.total_payload_bytes = 0
-        self.total_data_payload_bytes = 0
         self.last_error = ""
         self.last_put_at = 0.0
 
@@ -1482,12 +1555,6 @@ class PackWriter:
         self.purge_min_bytes = int_env("YD_PURGE_CLOSED_STREAM_MIN_BYTES", 256 * 1024)
         self.purge_priority_min = int_env("YD_PURGE_CLOSED_STREAM_PRIORITY_MIN", 3)
         self.purge_urgent_lane = bool_env("YD_PURGE_URGENT_LANE_ON_CLOSE", False)
-        self.purge_linger_s = max(0.0, float_env("YD_PURGE_CLOSED_STREAM_LINGER_S", 75.0))
-        self.purge_extra_linger_s = max(self.purge_linger_s, float_env("YD_PURGE_EXTRA_STREAM_LINGER_S", 90.0))
-        self.delayed_purge_tasks: Dict[int, asyncio.Task] = {}
-        self.total_delayed_purge_scheduled = 0
-        self.total_delayed_purge_cancelled = 0
-        self.total_delayed_purge_executed = 0
         self.total_slow_put_warnings = 0
         self.total_purged_frames = 0
         self.total_purged_bytes = 0
@@ -1612,11 +1679,7 @@ class PackWriter:
             if typ in (FT_OPEN, FT_OPEN_OK, FT_ERROR):
                 prio = 0
             elif typ in (FT_EOF, FT_CLOSE):
-                # EOF/CLOSE are normally urgent.  With stream reassembly enabled
-                # their payload carries end_seq, so the receiver can safely hold
-                # them until all lower DATA frames from any lane are delivered.
-                explicit = self._explicit_priority(priority)
-                prio = explicit if explicit is not None and explicit >= 2 and bool_env("YD_ORDER_CLOSE_AFTER_DATA", True) else 0
+                prio = 0
                 if self.control_wrap is not None and stream_reassembly_enabled():
                     payload = self.control_wrap(sid, typ, payload)
             elif typ == FT_STATUS:
@@ -1730,13 +1793,14 @@ class PackWriter:
         self.cond.notify_all()
         return requeued
 
-    async def _purge_stream_now(self, sid: int) -> int:
-        """Actually purge stale/heavy DATA for a stream after its linger window.
+    async def cancel_stream(self, sid: int) -> int:
+        """Purge only stale/heavy DATA for a closed stream.
 
-        cancel_stream() intentionally does not set a tombstone immediately: doing
-        that was the v67 regression where a normal request/response tail was
-        marked closed and DATA got dropped later in enqueue/requeue.  The
-        tombstone is installed only here, when the delayed purge really fires.
+        v65 was too aggressive: every close created a tombstone in both urgent
+        and data lanes, and queued bootstrap/normal Google responses could be
+        removed just because Safari closed one attempt quickly.  v66 keeps the
+        protection for the real bug (multi-MiB closed video DATA stuck in a
+        slow PUT) but does not purge urgent/bootstrap traffic by default.
         """
         if not self.purge_closed_streams:
             return 0
@@ -1781,7 +1845,8 @@ class PackWriter:
                 self.queues[prio] = newq
 
             # A large DATA pack may have already been popped and be stuck in PUT.
-            # Cancel/rebuild only after the linger window proves it is stale.
+            # Cancel/rebuild only if that in-flight pack contains purgeable heavy
+            # DATA, not merely small bootstrap bytes.
             if any(purgeable(frame) for frame in self.inflight_frames):
                 inflight_hit = True
                 self.inflight_rebuild_requested = True
@@ -1795,54 +1860,6 @@ class PackWriter:
             if removed or inflight_hit:
                 self.cond.notify_all()
         return removed
-
-    async def cancel_stream(self, sid: int) -> int:
-        """Schedule stale DATA purge without racing useful tail DATA.
-
-        v66/v67 immediate purge was too aggressive for multi-lane routing: CLOSE
-        could arrive before DATA that had been moved to data/extra REST lanes, so
-        the stream got tombstoned and later DATA was purged.  This keeps cleanup
-        for genuinely abandoned streams, but only after a linger window.  Until
-        then DATA remains eligible to be written in-order.
-        """
-        if not self.purge_closed_streams:
-            return 0
-        if self.name.endswith(":urgent") and not self.purge_urgent_lane:
-            return 0
-        if not bool_env("YD_DELAYED_PURGE_CLOSED_STREAMS", True):
-            return await self._purge_stream_now(sid)
-        async with self.cond:
-            pending_for_stream = self.pending_data_by_stream.get(sid, 0)
-            if pending_for_stream < self.purge_min_bytes and not any(
-                f.stream_id == sid and f.typ == FT_DATA and f.payload and len(f.payload) >= self.purge_min_bytes
-                for q in self.queues for f in q
-            ) and not any(
-                f.stream_id == sid and f.typ == FT_DATA and f.payload and len(f.payload) >= self.purge_min_bytes
-                for f in self.inflight_frames
-            ):
-                return 0
-        tasks = self.delayed_purge_tasks
-        old = tasks.get(sid)
-        if old is not None and not old.done():
-            return 0
-        linger = self.purge_extra_linger_s if self.name.endswith(":extra") else self.purge_linger_s
-        self.total_delayed_purge_scheduled += 1
-
-        async def delayed_purge() -> None:
-            try:
-                await asyncio.sleep(linger)
-                removed = await self._purge_stream_now(sid)
-                if removed:
-                    logging.debug("delayed purge lane=%s sid=%s removed=%s after %.1fs", self.name, sid, removed, linger)
-                self.total_delayed_purge_executed += 1
-            except asyncio.CancelledError:
-                self.total_delayed_purge_cancelled += 1
-                raise
-            finally:
-                tasks.pop(sid, None)
-
-        tasks[sid] = asyncio.create_task(delayed_purge(), name=f"delayed-purge:{self.name}:{sid}")
-        return 0
 
     def _maybe_reclassify_locked(self, *, force: bool = False) -> None:
         if not self.reclassify_enabled:
@@ -1955,9 +1972,8 @@ class PackWriter:
         if not self.merge_adjacent_data or frame.typ != FT_DATA or not frame.payload:
             return frame
         if stream_reassembly_enabled() and is_stream_sequence_payload(frame.payload):
-            # Each wrapped DATA payload is one sequenced transport packet.
-            # Merging would concatenate two sequence headers into one frame and
-            # break receiver-side reassembly.
+            # Each sequenced DATA frame is an indivisible reassembly packet.
+            # Merging would concatenate sequence headers and corrupt order.
             return frame
         # Merge queued DATA for the same stream and priority into this outgoing
         # frame, but never beyond the *remaining* capacity of the current pack.
@@ -2166,14 +2182,9 @@ class PackWriter:
                 try:
                     await self._put_pack_with_progress(path, payload, len(frames))
                     self.last_put_at = time.time()
-                    payload_bytes = sum(len(f.payload or b"") for f in frames)
-                    data_payload_bytes = sum(len(f.payload or b"") for f in frames if f.typ == FT_DATA)
                     self.total_packs += 1
                     self.total_frames += len(frames)
                     self.total_bytes += len(payload)
-                    self.total_pack_bytes += len(payload)
-                    self.total_payload_bytes += payload_bytes
-                    self.total_data_payload_bytes += data_payload_bytes
                     self.last_error = ""
                     async with self.cond:
                         self._account_sent_locked(frames)
@@ -2220,10 +2231,6 @@ class PackWriter:
             "total_packs": self.total_packs,
             "total_frames": self.total_frames,
             "total_bytes": self.total_bytes,
-            "total_pack_bytes": self.total_pack_bytes,
-            "total_payload_bytes": self.total_payload_bytes,
-            "total_data_payload_bytes": self.total_data_payload_bytes,
-            "total_useful_payload_bytes": max(0, self.total_data_payload_bytes - self.total_purged_bytes),
             "last_error": self.last_error,
             "last_put_at": self.last_put_at,
             "inflight_put_path": self.inflight_put_path,
@@ -2235,10 +2242,6 @@ class PackWriter:
             "total_purged_frames": self.total_purged_frames,
             "total_purged_bytes": self.total_purged_bytes,
             "total_inflight_put_cancels": self.total_inflight_put_cancels,
-            "delayed_purge_tasks": len(self.delayed_purge_tasks),
-            "total_delayed_purge_scheduled": self.total_delayed_purge_scheduled,
-            "total_delayed_purge_executed": self.total_delayed_purge_executed,
-            "total_delayed_purge_cancelled": self.total_delayed_purge_cancelled,
             "cancelled_streams": len(self.cancelled_streams),
             "inflight_frame_count": len(self.inflight_frames),
             "inflight_streams": len({f.stream_id for f in self.inflight_frames}),
@@ -2271,15 +2274,13 @@ class PackReader:
         self.wake = asyncio.Event()
         self.total_packs = 0
         self.total_frames = 0
-        # Transport pack bytes read from this lane.  Useful application bytes
-        # are accounted at local_proxy/relay_worker after stream-state checks.
         self.total_bytes = 0
-        self.total_pack_bytes = 0
-        self.total_payload_bytes = 0
-        self.total_data_payload_bytes = 0
         self.last_error = ""
         self.last_get_at = 0.0
         self.empty_misses = 0
+        self.total_deleted_packs = 0
+        self.total_delete_errors = 0
+        self.last_delete_error = ""
 
     def boost(self, duration: Optional[float] = None) -> None:
         # A local event (new outbound data, OPEN, received pack) makes the next
@@ -2300,6 +2301,34 @@ class PackReader:
             self.wake.clear()
             if woke:
                 self.empty_misses = 0
+
+    async def _cleanup_pack_after_read(self, path: str) -> None:
+        if not bool_env("YD_CLEANUP_PACK_AFTER_READ", True):
+            return
+        # Delete only after this reader successfully GETs and decodes the pack.
+        # That makes cleanup best-effort and safe for active streams: unread
+        # next-seq packs are never touched here.
+        delay = max(0.0, float_env("YD_CLEANUP_PACK_AFTER_READ_DELAY_S", 0.2))
+        if delay:
+            await asyncio.sleep(delay)
+        retries = max(0, int_env("YD_CLEANUP_PACK_DELETE_RETRIES", 3))
+        for attempt in range(retries + 1):
+            try:
+                delete = getattr(self.dav, "delete_bytes", None)
+                if delete is None:
+                    return
+                await delete(path)
+                self.total_deleted_packs += 1
+                self.last_delete_error = ""
+                logging.debug("cleanup deleted consumed pack %s", path)
+                return
+            except Exception as exc:
+                self.total_delete_errors += 1
+                self.last_delete_error = repr(exc)[:300]
+                if attempt >= retries:
+                    logging.debug("cleanup delete failed for %s: %r", path, exc)
+                    return
+                await asyncio.sleep(min(2.0, 0.2 * (attempt + 1)))
 
     def _current_delay(self) -> float:
         # Do not hammer GET <next>.pack forever while the other side is idle.
@@ -2331,18 +2360,15 @@ class PackReader:
                     await self._sleep(0.15)
                     continue
                 self.seq += 1
-                payload_bytes = sum(len(f.payload or b"") for f in frames)
-                data_payload_bytes = sum(len(f.payload or b"") for f in frames if f.typ == FT_DATA)
                 self.total_packs += 1
                 self.total_frames += len(frames)
                 self.total_bytes += len(data)
-                self.total_pack_bytes += len(data)
-                self.total_payload_bytes += payload_bytes
-                self.total_data_payload_bytes += data_payload_bytes
                 self.last_error = ""
                 self.last_get_at = time.time()
                 self.boost()
                 logging.debug("GET %s frames=%d bytes=%d", path, len(frames), len(data))
+                if bool_env("YD_CLEANUP_PACK_AFTER_READ", True):
+                    asyncio.create_task(self._cleanup_pack_after_read(path), name=f"cleanup-pack:{self.name}:{self.seq-1}")
                 return frames
 
             # Missing expected pack: back off deterministically.  v52 used
@@ -2364,12 +2390,13 @@ class PackReader:
             "total_packs": self.total_packs,
             "total_frames": self.total_frames,
             "total_bytes": self.total_bytes,
-            "total_pack_bytes": self.total_pack_bytes,
-            "total_payload_bytes": self.total_payload_bytes,
-            "total_data_payload_bytes": self.total_data_payload_bytes,
             "last_error": self.last_error,
             "last_get_at": self.last_get_at,
             "empty_misses": self.empty_misses,
+            "cleanup_after_read": bool_env("YD_CLEANUP_PACK_AFTER_READ", True),
+            "total_deleted_packs": self.total_deleted_packs,
+            "total_delete_errors": self.total_delete_errors,
+            "last_delete_error": self.last_delete_error,
         }
 
 
@@ -2400,29 +2427,6 @@ class LaneWriter:
         self.data_dav = data_dav or dav
         self.extra_dav = extra_dav
         self.extra_enabled = extra_dav is not None and bool_env("YD_EXTRA_LARGE_REST_LANE", True)
-        # Cross-lane routing can otherwise reorder stream EOF/CLOSE ahead of
-        # already queued DATA.  Track the lane that last carried DATA for each
-        # stream so graceful/normal close is published behind the data tail
-        # instead of through the urgent lane.
-        self.stream_last_data_lane: Dict[int, str] = {}
-        self.stream_last_data_priority: Dict[int, int] = {}
-        # A stream may briefly have DATA in more than one lane: small/bootstrap
-        # chunks in WebDAV data and later bulk chunks in REST extra.  Ordering
-        # EOF/CLOSE by the last DATA lane alone is not enough in that case,
-        # because a data-lane CLOSE can overtake older extra-lane DATA.
-        self.stream_data_lanes: Dict[int, set[str]] = {}
-        # Once a stream starts carrying non-bootstrap DATA on a lane, keep all
-        # subsequent DATA for that stream on the same lane.  Without this, REST
-        # extra packs can arrive before older WebDAV data packs and corrupt
-        # byte order inside media responses (browser then reports unsupported
-        # format).
-        self.stream_data_lane_lock: Dict[int, str] = {}
-        self.total_lane_lock_hits = 0
-        self.total_lane_lock_blocks = 0
-        # Shared per-stream DATA sequence numbers for all physical lanes.
-        # PackWriter calls these wrappers after its own chunking, so each actual
-        # transmitted DATA frame receives exactly one monotonically increasing
-        # sequence number independent of urgent/data/extra routing.
         self.stream_tx_seq: Dict[int, int] = {}
         self.total_seq_wrapped_data = 0
         self.total_seq_wrapped_controls = 0
@@ -2491,9 +2495,7 @@ class LaneWriter:
             self.extra.start()
 
     def _route_to_urgent(self, typ: int, priority: Optional[int], payload: bytes) -> bool:
-        if typ in (FT_OPEN, FT_OPEN_OK, FT_ERROR):
-            return True
-        if typ == FT_CLOSE:
+        if typ in (FT_OPEN, FT_OPEN_OK, FT_ERROR, FT_EOF, FT_CLOSE):
             return True
         if typ == FT_DATA:
             return priority is not None and int(priority) <= 1
@@ -2506,114 +2508,20 @@ class LaneWriter:
         threshold = int_env("YD_EXTRA_LARGE_FRAME_BYTES", int_env("YD_BULK_INFER_FRAME_BYTES", 96 * 1024))
         return p >= 3 and len(payload or b"") >= threshold
 
-    def _writer_for_lane(self, lane: str) -> PackWriter:
-        if lane == "extra" and self.extra is not None:
-            return self.extra
-        if lane == "urgent":
-            return self.urgent
-        return self.data
-
-    def _tail_lane_for_stream(self, sid: int) -> str:
-        lanes = self.stream_data_lanes.get(sid) or set()
-        # Prefer the slowest/most delayed lane that has ever carried DATA for
-        # this stream.  This prevents CLOSE/EOF from overtaking older DATA on
-        # another lane.  If extra was used, it is the safe tail lane.
-        if "extra" in lanes and self.extra is not None:
-            return "extra"
-        if "data" in lanes:
-            return "data"
-        if "urgent" in lanes:
-            return "urgent"
-        return self.stream_last_data_lane.get(sid, "urgent")
-
-    def _locked_data_lane_for_send(self, sid: int, priority: Optional[int], payload: bytes) -> Optional[str]:
-        if not payload:
-            return None
-        # v72 default: do not pin streams to one physical lane.  DATA frames are
-        # sequenced and reassembled on the receiver, so small bootstrap chunks
-        # may use urgent/data while later bulk chunks move to REST extra.
-        if stream_reassembly_enabled() and bool_env("YD_DISABLE_LANE_LOCK_WITH_REASSEMBLY", True):
-            return None
-        locked = self.stream_data_lane_lock.get(sid)
-        if locked is not None:
-            self.total_lane_lock_hits += 1
-            return locked
-        # Do not lock the very first tiny bootstrap frame.  It may be a TLS or
-        # HTTP header fragment and is intentionally latency-sensitive.  The first
-        # normal/bulk DATA frame decides the stable lane for this stream.
-        p = 2 if priority is None else max(0, min(4, int(priority)))
-        if p <= 1:
-            return None
-        if self._route_to_extra(FT_DATA, priority, payload):
-            lane = "extra"
-        else:
-            lane = "data"
-        self.stream_data_lane_lock[sid] = lane
-        return lane
-
     async def send(self, typ: int, sid: int, payload: bytes = b"", *, priority: Optional[int] = None) -> None:
         payload = payload or b""
-        lane = "data"
-        tail_priority = priority
-        if typ == FT_DATA and payload:
-            locked_lane = self._locked_data_lane_for_send(sid, priority, payload)
-            if locked_lane is not None:
-                lane = locked_lane
-                writer = self._writer_for_lane(lane)
-            elif self._route_to_urgent(typ, priority, payload):
-                lane = "urgent"
-                writer = self.urgent
-            elif self._route_to_extra(typ, priority, payload):
-                lane = "extra"
-                writer = self.extra
-            else:
-                lane = "data"
-                writer = self.data
-        elif typ in (FT_EOF, FT_CLOSE) and stream_reassembly_enabled():
-            # v72: control frames may travel urgent again.  They carry end_seq,
-            # so the receiver reassembler will not expose EOF/CLOSE until every
-            # DATA frame with a lower sequence number has arrived from any lane.
-            lane = "urgent"
-            writer = self.urgent
-            tail_priority = 0
-        elif typ == FT_EOF:
-            # Legacy mode without reassembly: EOF must still follow the slowest
-            # lane that carried DATA.
-            lane = self._tail_lane_for_stream(sid)
-            writer = self._writer_for_lane(lane)
-            if sid in self.stream_last_data_lane or sid in self.stream_data_lanes:
-                tail_priority = 4
-        elif typ == FT_CLOSE and bool_env("YD_ORDER_CLOSE_AFTER_DATA", True) and (sid in self.stream_last_data_lane or sid in self.stream_data_lanes):
-            # Legacy mode without reassembly: do not let CLOSE overtake DATA.
-            lane = self._tail_lane_for_stream(sid)
-            writer = self._writer_for_lane(lane)
-            tail_priority = 4
-        elif self._route_to_urgent(typ, priority, payload):
-            lane = "urgent"
+        if self._route_to_urgent(typ, priority, payload):
             writer = self.urgent
         elif self._route_to_extra(typ, priority, payload):
-            lane = "extra"
             writer = self.extra
         else:
-            lane = "data"
             writer = self.data
-        await writer.send(typ, sid, payload, priority=tail_priority)
-        if typ == FT_DATA and payload:
-            self.stream_last_data_lane[sid] = lane
-            self.stream_data_lanes.setdefault(sid, set()).add(lane)
-            self.stream_last_data_priority[sid] = 2 if priority is None else max(0, min(4, int(priority)))
-        elif typ in (FT_EOF, FT_CLOSE, FT_ERROR):
-            self.stream_last_data_lane.pop(sid, None)
-            self.stream_last_data_priority.pop(sid, None)
-            self.stream_data_lanes.pop(sid, None)
-            self.stream_data_lane_lock.pop(sid, None)
+        await writer.send(typ, sid, payload, priority=priority)
+        if typ in (FT_EOF, FT_CLOSE, FT_ERROR):
             self.stream_tx_seq.pop(sid, None)
 
     async def wait_can_accept(self, sid: int, *, priority: int = 2, incoming_bytes: int = 0) -> None:
-        locked = self.stream_data_lane_lock.get(sid)
-        if locked is not None:
-            writer = self._writer_for_lane(locked)
-        elif int(priority) <= 1:
+        if int(priority) <= 1:
             writer = self.urgent
         elif self.extra is not None and int(priority) >= 3 and incoming_bytes >= int_env("YD_EXTRA_LARGE_FRAME_BYTES", int_env("YD_BULK_INFER_FRAME_BYTES", 96 * 1024)):
             writer = self.extra
@@ -2627,11 +2535,6 @@ class LaneWriter:
             removed += await self.extra.cancel_stream(sid)
         if bool_env("YD_PURGE_URGENT_LANE_ON_CLOSE", False):
             removed += await self.urgent.cancel_stream(sid)
-        self.stream_last_data_lane.pop(sid, None)
-        self.stream_last_data_priority.pop(sid, None)
-        self.stream_data_lanes.pop(sid, None)
-        self.stream_data_lane_lock.pop(sid, None)
-        self.stream_tx_seq.pop(sid, None)
         return removed
 
     def boost(self) -> None:
@@ -2674,17 +2577,8 @@ class LaneWriter:
             "total_packs": sum(s["total_packs"] for s in lane_snaps.values()),
             "total_frames": sum(s["total_frames"] for s in lane_snaps.values()),
             "total_bytes": sum(s["total_bytes"] for s in lane_snaps.values()),
-            "total_pack_bytes": sum(s.get("total_pack_bytes", s.get("total_bytes", 0)) for s in lane_snaps.values()),
-            "total_payload_bytes": sum(s.get("total_payload_bytes", 0) for s in lane_snaps.values()),
-            "total_data_payload_bytes": sum(s.get("total_data_payload_bytes", 0) for s in lane_snaps.values()),
-            "total_useful_payload_bytes": sum(s.get("total_useful_payload_bytes", 0) for s in lane_snaps.values()),
             "last_error": next((s["last_error"] for s in lane_snaps.values() if s["last_error"]), ""),
             "last_put_at": max(s["last_put_at"] for s in lane_snaps.values()),
-            "tracked_last_data_lanes": len(self.stream_last_data_lane),
-            "tracked_stream_data_lanes": len(self.stream_data_lanes),
-            "tracked_stream_data_lane_locks": len(self.stream_data_lane_lock),
-            "total_lane_lock_hits": self.total_lane_lock_hits,
-            "total_lane_lock_blocks": self.total_lane_lock_blocks,
             "stream_seq_enabled": stream_reassembly_enabled(),
             "tracked_stream_tx_seq": len(self.stream_tx_seq),
             "total_seq_wrapped_data": self.total_seq_wrapped_data,
@@ -2802,9 +2696,6 @@ class LaneReader:
             "total_packs": sum(s["total_packs"] for s in lane_snaps.values()),
             "total_frames": sum(s["total_frames"] for s in lane_snaps.values()),
             "total_bytes": sum(s["total_bytes"] for s in lane_snaps.values()),
-            "total_pack_bytes": sum(s.get("total_pack_bytes", s.get("total_bytes", 0)) for s in lane_snaps.values()),
-            "total_payload_bytes": sum(s.get("total_payload_bytes", 0) for s in lane_snaps.values()),
-            "total_data_payload_bytes": sum(s.get("total_data_payload_bytes", 0) for s in lane_snaps.values()),
             "last_error": next((s["last_error"] for s in lane_snaps.values() if s["last_error"]), ""),
             "last_get_at": max(s["last_get_at"] for s in lane_snaps.values()),
             "empty_misses": sum(s["empty_misses"] for s in lane_snaps.values()),

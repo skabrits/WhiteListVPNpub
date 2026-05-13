@@ -1,29 +1,43 @@
-# Yandex WebDAV Pack Proxy v72
+# Yandex WebDAV Pack Proxy v74 integrated
 
-HTTP CONNECT proxy that uses Yandex WebDAV / Yandex.Disk REST only as a packet transport. Both endpoints keep TCP state in memory; Disk carries ordered binary pack files with multiplexed frames from many TCP streams.
+HTTP CONNECT proxy that uses Yandex WebDAV only as a full-duplex packet transport. Both endpoints keep TCP state in memory; WebDAV carries ordered binary pack files with multiplexed frames from many TCP streams.
 
-## v72 changes
+## v74 integrated changes
 
-v72 replaces the v71 lane-lock workaround with a real per-stream reassembly layer. Pack lanes may now deliver DATA out of order; the receiver buffers sequenced DATA frames and writes to the browser/upstream socket only when all earlier packets for that stream are present.
+This is a full ready-to-run package, not a patch-only zip. It combines the v66 base with the later production fixes that were previously shipped as patches:
 
-- DATA frames now carry a per-stream sequence number after PackWriter chunking, so every actual transport packet has one sequence.
-- EOF/CLOSE carry `end_seq`; they can travel urgent again, but the receiver holds them until all lower DATA sequences arrive. This should address media errors such as “unsupported format” caused by out-of-order bytes or early close.
-- Stream-to-lane pinning is disabled by default when reassembly is enabled, so a stream may start with tiny urgent/data chunks and later move heavy chunks to REST extra without corrupting byte order.
-- REST runtime pack sizing from v71 is preserved: REST can extrapolate from measured PUT throughput and the 50s probe budget, so ~0.11--0.12 MiB/s REST can choose roughly 5 MiB instead of stopping at the 2 MiB probe.
-- Relay-side downstream backlog throttle is preserved: the relay stops reading upstream when queued-to-local bytes exceed a throughput-based delivery window.
-- v70 fixes are preserved: extra REST pack values are applied from autotune, stale 32 MiB `.env` values are clamped, and stats distinguish transport pack bytes from delivered DATA payload.
+- v72-style per-stream ordered reassembly: DATA frames carry per-stream sequence numbers, and EOF/CLOSE carry end_seq. The receiver buffers out-of-order DATA from urgent/data/extra lanes and writes to the socket only in strict stream order.
+- v73 relay upstream proxy support: relay_worker can reach actual websites through a remote HTTP/HTTPS proxy using CONNECT.
+- v73 safe Yandex.Disk cleanup: pack files are deleted only after they were successfully GET-read and decoded by the receiving side.
+- v74 directional extra autotune: PUT backend and GET backend are selected separately, so REST PUT can be used while REST GET is rejected/downgraded to WebDAV on the side where it is bad or zero.
+- v74 mixed-backend extra pack sizing: if any selected extra operation uses WebDAV, extra pack size is capped to a moderate mixed-backend value instead of blindly using the REST PUT size.
+- relay downstream backlog throttle: relay pauses upstream website reads when it has already queued much more DATA than local_proxy reports as delivered to the browser.
 
 The model is:
 
 ```text
 local/relay keep state, queues, windows, retransmit intent
-WebDAV/REST only move ordered pack files
-urgent lane: bootstrap/control, small and fast
-data lane: ordinary WebDAV DATA, measured pack size, typically 512 KiB on slow-but-stable WebDAV
-extra lane: REST bulk DATA only when REST wins autotune
-EOF/CLOSE must not overtake queued DATA
-purge must clean dead streams, not valid tails
+WebDAV only moves big ordered pack files
+one pack can contain frames from many TCP streams
+bulk is inferred from flow behavior, not hostname regex
+read and write directions must not starve each other during TLS bootstrap
 ```
+
+
+## v74 hotfix2: autotune probe budget restored
+
+The previous full integration accidentally lost the adaptive 50s probe budget and went back to the old unbounded probe loop. Hotfix2 restores it for both WebDAV and REST:
+
+```env
+YD_AUTOTUNE_MAX_PROBE_SECONDS=50
+YD_WEBDAV_AUTOTUNE_MAX_PROBE_SECONDS=50
+YD_REST_AUTOTUNE_MAX_PROBE_SECONDS=50
+YD_AUTOTUNE_PROBE_HARD_TIMEOUT_S=60
+YD_AUTOTUNE_ADAPTIVE_PROBES=1
+YD_AUTOTUNE_MIN_PROBE_GROWTH=1.50
+```
+
+Meaning: the 512 KiB WebDAV probe can still finish on a slow link, but a predicted multi-minute 2 MiB probe is shrunk or skipped; if an actual PUT/GET hangs, it is cancelled at the hard timeout.
 
 ## Run
 
@@ -53,24 +67,28 @@ Raw status:
 http://127.0.0.1:8898/api/status
 ```
 
+## What to watch in UI
+
+- `429`: should stay 0. If it grows, lower `YD_WEBDAV_RPS` or set `YD_WEBDAV_FULL_DUPLEX_RPS=0`.
+- bootstrap streams with `517 B / 0 B`: should not stay for several seconds.
+- `writer q`: should not grow without bound.
+- `pending`: DATA bytes waiting for WebDAV pack PUT. Tens of MB are acceptable during video.
+- `total_merged_frames`: should grow under video/heavy load.
+- `total_resplit`: should stay low; resplitting means only “too large for one pack”.
+- `Autotune`: shows chosen pack size and measured PUT/GET speed. If it says 429 > 0, lower `YD_WEBDAV_RPS`.
+- `Stream reassembly` in raw status: buffered frames/bytes should usually be near zero; short spikes are normal when REST extra beats WebDAV data.
+- `downstream_backlog` in raw status: should stay around the configured delivery window, not grow to hundreds of MB or GB.
+
 ## Suggested starting values
 
 ```env
-YD_RUN=prod-v72-001
+YD_RUN=prod-v74-001
 YD_WEBDAV_RPS=8.0
 YD_WEBDAV_FULL_DUPLEX_RPS=1
 YD_STARTUP_AUTOTUNE=1
 YD_AUTOTUNE_OVERRIDE=0
-YD_AUTOTUNE_SIZES=65536,524288,2097152
-YD_AUTOTUNE_ADAPTIVE_PROBES=1
-YD_AUTOTUNE_MAX_PROBE_SECONDS=50
-YD_AUTOTUNE_PROBE_HARD_TIMEOUT_S=60
-YD_AUTOTUNE_MIN_PROBE_GROWTH=1.5
-YD_AUTOTUNE_PACK_SCORE_TOLERANCE=0.85
-YD_AUTOTUNE_SAFETY_CLAMP=1
-YD_AUTOTUNE_CLAMP_WEBDAV_ALWAYS=1
 YD_MAX_STREAMS=96
-YD_MAX_PACK_BYTES=524288
+YD_MAX_PACK_BYTES=33554432
 YD_MAX_PACK_FRAMES=4096
 YD_FLUSH_MS=60
 YD_BOOTSTRAP_FLUSH_MS=20
@@ -79,68 +97,116 @@ YD_WRITER_MAX_PENDING_BYTES=67108864
 YD_STREAM_MAX_PENDING_BYTES=33554432
 YD_BULK_STREAM_MAX_PENDING_BYTES=33554432
 YD_READ_TARGET_BYTES=262144
-YD_BULK_READ_TARGET_BYTES=393216
+YD_BULK_READ_TARGET_BYTES=4194304
 YD_BULK_COALESCE_MS=80
-YD_BULK_FRAME_MAX_BYTES=524288
+YD_BULK_FRAME_MAX_BYTES=33554432
 YD_DYNAMIC_RESPLIT=0
 YD_MERGE_ADJACENT_DATA=1
-YD_STREAM_REASSEMBLY=1
-YD_DISABLE_LANE_LOCK_WITH_REASSEMBLY=1
-YD_STREAM_REASSEMBLY_MAX_BYTES=134217728
-YD_STREAM_REASSEMBLY_MAX_STREAM_BYTES=67108864
-YD_DELAYED_PURGE_CLOSED_STREAMS=1
-YD_ORDER_CLOSE_AFTER_DATA=1
-YD_PURGE_CLOSED_STREAM_LINGER_S=75
-YD_PURGE_EXTRA_STREAM_LINGER_S=90
 YD_SUPPRESS_EXPECTED_DNS_ERRORS=1
 YD_SUPPRESS_DNS_ERROR_RE=(^|\.)ipv6-internet\.yandex\.net$
 YD_DNS_NEGATIVE_CACHE_S=300
 ```
 
-## Autotune behavior
+If WebDAV PUT duration becomes visibly long, v65 can clamp WebDAV DATA packs automatically (`YD_AUTOTUNE_SAFETY_CLAMP=1`). If you enable REST DATA writes, large DATA packs can remain large via `YD_DATA_MAX_PACK_BYTES` while urgent/control WebDAV stays small.
 
-The nominal probe list can stay:
+## v59 priority lanes
+
+`YD_PRIORITY_LANES=1` is enabled by default. Each direction now has two append logs:
+
+- `urgent`: OPEN/OPEN_OK/ERROR/CLOSE/EOF and first bootstrap DATA frames;
+- `data`: normal, bulk and status frames.
+
+This removes the single-log head-of-line blocking case where one slow large DATA PUT
+keeps new TLS bootstrap responses queued for tens of seconds.
+
+
+## v62 autotune verbosity and bulk inference
+
+`YD_STARTUP_AUTOTUNE=1` writes and reads several probe files under the current run and records measured PUT/GET throughput plus live progress in the status UI.
+
+By default explicit `.env` values win. For full automatic size tuning either delete manual values such as `YD_MAX_PACK_BYTES`, `YD_BULK_READ_TARGET_BYTES`, `YD_BULK_INFER_*`, or set:
 
 ```env
-YD_AUTOTUNE_SIZES=65536,524288,2097152
+YD_AUTOTUNE_OVERRIDE=1
 ```
 
-With `YD_AUTOTUNE_MAX_PROBE_SECONDS=50`, v72 should normally run the 64 KiB probe and the important 512 KiB probe. If the measured speed predicts that the 2 MiB probe would exceed the budget, v72 shrinks it or skips it when the shrunken size is not meaningfully larger than the already completed 512 KiB probe.
+Bulk is no longer based on host regex. It is inferred from the next payload size, total downstream bytes, recent downstream bytes, downstream/client ratio, average frame size and current pending writer backlog. A large early server payload is no longer treated as bootstrap just because it is among the first frames.
 
-The pack chooser does not use a hardcoded 512 KiB floor. Instead, successful probe sizes become candidates. v72 chooses the largest measured size whose effective PUT/GET score is close to the best measured score:
+
+## v62 startup behaviour
+
+The relay status UI is now opened before WebDAV directory creation and before autotune, so `http://127.0.0.1:8898/` should be available even while the process is still in the boot phase. Logs are emitted before the first WebDAV request. Startup autotune is **not** bounded by a synthetic global timeout. Instead it reports progress continuously: current phase, probe number, file size, elapsed phase time and PUT/GET speed. Use `YD_AUTOTUNE_VERBOSE=1` and `YD_AUTOTUNE_PROGRESS_INTERVAL=2.0` to tune how often it logs while a WebDAV operation is still in flight.
+
+## v65 REST DATA lane and slow-PUT safety
+
+If WebDAV PUT is much slower than expected, enable the REST backend only for the DATA lane. This keeps the low-latency urgent lane on WebDAV while large bulk/video packs are uploaded through Yandex.Disk REST:
 
 ```env
-YD_AUTOTUNE_PACK_SCORE_TOLERANCE=0.85
-# Optional manual override only, normally leave unset:
-# YD_AUTOTUNE_MIN_PACK_BYTES=524288
+YD_DATA_LANE_WRITE_BACKEND=auto
+YD_REST_TOKEN=<OAuth token, or use YANDEX_DISK_TOKEN>
+YD_REST_DATA_WRITE_RPS=4.0
 ```
 
-This means a 15 KiB/s WebDAV link with a 50s budget should normally run 64 KiB and 512 KiB, skip/shrink the 2 MiB death-probe, and select 512 KiB only because it was actually measured and not because it was forced. If old `.env` still says `YD_MAX_PACK_BYTES=33554432`, v72 clamps WebDAV urgent/data packs to the chosen value by default:
+`auto` means: use REST for data writes when a token exists, otherwise use WebDAV. The read side stays WebDAV by default:
+
+```env
+YD_DATA_LANE_READ_BACKEND=webdav
+```
+
+You can force REST reads too, but that is usually not the first choice because every REST download performs `resources/download` first and then downloads from the returned href. Use it only if WebDAV GET is also slow or unstable:
+
+```env
+YD_DATA_LANE_READ_BACKEND=rest
+YD_REST_DATA_READ_RPS=4.0
+```
+
+Path mapping is derived from `YD_BASE`: `YD_BASE=/test` maps to REST root `disk:/test`. Override with `YD_REST_ROOT` if your REST namespace differs.
+
+
+## v65 pending-data / closed-stream purge fix
+
+The status pattern below means the data writer is blocked, not that 429 is hidden:
+
+```text
+data lane pending grows to several MiB
+last_put_at is old
+429 = 0
+local reader next_seq stays at the previous data pack
+```
+
+v65 addresses this in four ways:
+
+1. DATA candidates are never removed from the queue unless at least a fitting piece is actually emitted into the current pack.
+2. Merge uses the remaining capacity of the current pack, not the whole pack capacity.
+3. If WebDAV PUT is measured as very slow and the config still asks for huge WebDAV DATA packs, autotune safety-clamps the WebDAV data pack size. REST DATA writes are exempt and use `YD_DATA_MAX_PACK_BYTES` instead.
+4. When a stream closes, the writer purges queued DATA for that stream and marks the stream as cancelled for `YD_CANCELLED_STREAM_TTL_S`. If stale DATA is already inside an in-flight slow PUT, that PUT is cancelled, live frames are requeued, stale DATA is subtracted from pending counters, and the same pack sequence is reused for the next real pack.
+
+Useful knobs:
 
 ```env
 YD_AUTOTUNE_SAFETY_CLAMP=1
-YD_AUTOTUNE_CLAMP_WEBDAV_ALWAYS=1
+YD_AUTOTUNE_SLOW_PUT_MIB_S=0.25
+YD_AUTOTUNE_CLAMP_RATIO=2.0
+YD_PACK_PUT_PROGRESS_INTERVAL=15
+YD_PACK_PUT_SLOW_LOG_S=30
+YD_CANCELLED_STREAM_TTL_S=300
+# for REST data lane only:
+YD_DATA_MAX_PACK_BYTES=33554432
+YD_DATA_BULK_FRAME_MAX_BYTES=33554432
+YD_DATA_BULK_READ_TARGET_BYTES=4194304
 ```
 
-Disable only for experiments:
 
-```env
-YD_AUTOTUNE_CLAMP_WEBDAV_ALWAYS=0
-# or
-YD_AUTOTUNE_SAFETY_CLAMP=0
-```
+## v66 REST autotune and 3-lane mode
 
-## REST / extra lane
-
-`YD_DATA_LANE_WRITE_BACKEND=auto` benchmarks REST against WebDAV. REST is selected only if its measured PUT speed beats WebDAV by `YD_REST_PREFER_PUT_RATIO`.
+`YD_DATA_LANE_WRITE_BACKEND=auto` no longer means “use REST if a token exists”. Both WebDAV and REST are probed at startup when a REST token is present. REST is selected only if its measured PUT speed is at least `YD_REST_PREFER_PUT_RATIO` times WebDAV PUT speed.
 
 Default winning-REST mode is `extra-rest`:
 
 ```text
-urgent lane: WebDAV, OPEN/OPEN_OK/ERROR/bootstrap DATA
-normal data lane: WebDAV, ordinary foreground DATA, default 512 KiB packs
+urgent lane: WebDAV, OPEN/OPEN_OK/CLOSE/ERROR/EOF/bootstrap DATA
+data lane: WebDAV, ordinary foreground DATA
 extra lane: REST, extra-large/bulk DATA only
-EOF/CLOSE: urgent with end_seq; receiver holds until the DATA tail is complete
 ```
 
 Useful knobs:
@@ -148,96 +214,98 @@ Useful knobs:
 ```env
 YD_DATA_LANE_WRITE_BACKEND=auto
 YD_AUTO_REST_MODE=extra-rest
-YD_REST_TOKEN=<OAuth token, or use YANDEX_DISK_TOKEN>
 YD_REST_PREFER_PUT_RATIO=1.15
 YD_REST_AUTOTUNE=1
-YD_REST_AUTOTUNE_EXTRAPOLATE_PACK=1
-YD_REST_AUTOTUNE_RUNTIME_PACK_FRACTION=0.90
-# Optional cap for extrapolated REST runtime pack size.
-# YD_REST_AUTOTUNE_MAX_PACK_BYTES=8388608
 YD_EXTRA_LARGE_REST_LANE=1
 YD_EXTRA_LARGE_FRAME_BYTES=98304
-# Usually leave these unset; v72 applies them from measured REST autotune.
-# Example only, not a fixed recommendation:
-# YD_EXTRA_MAX_PACK_BYTES=2097152
-# YD_EXTRA_BULK_FRAME_MAX_BYTES=2097152
-# YD_EXTRA_BULK_READ_TARGET_BYTES=1572864
-YD_AUTOTUNE_CLAMP_REST_LANES_ALWAYS=1
-YD_AUTOTUNE_CLAMP_EXTRA_PACK=1
-YD_AUTOTUNE_REST_PACK_CLAMP_RATIO=1.25
 ```
 
-## Stream reassembly / close ordering
+To force old behaviour, use `YD_DATA_LANE_WRITE_BACKEND=webdav`. To force all DATA through REST, use `YD_DATA_LANE_WRITE_BACKEND=rest`.
 
-v72 keeps purge enabled, but moves correctness to ordered stream reassembly. DATA frames are sequenced per stream; EOF/CLOSE carry end_seq and are not exposed to the socket until all lower DATA sequences have arrived. It also treats plain HTTP client EOF as graceful request-body EOF, so queued request DATA is not scheduled for purge before its trailing FT_EOF drains. CONNECT client close is still treated as abrupt tunnel teardown.
+## v66 conservative closed-stream purge
 
-Old bad order:
+v65 could purge too aggressively and kill normal Google requests. v66 does not purge urgent/bootstrap lane by default and does not remove EOF/CLOSE/ERROR. It purges only heavy/bulk DATA, controlled by:
 
-```text
-DATA goes to data/extra lane
-CLOSE goes urgent
-peer closes stream
-queued/in-flight DATA is tombstoned and purged
+```env
+YD_PURGE_CLOSED_STREAM_DATA=1
+YD_PURGE_CLOSED_STREAM_MIN_BYTES=262144
+YD_PURGE_CLOSED_STREAM_PRIORITY_MIN=3
+YD_PURGE_URGENT_LANE_ON_CLOSE=0
 ```
 
-v72 order:
 
-```text
-DATA seq=0 may go urgent/data
-DATA seq=1..N may go REST extra
-EOF/CLOSE goes urgent with end_seq=N+1
-receiver buffers out-of-order DATA and held EOF/CLOSE
-socket sees seq=0, seq=1, ..., EOF/CLOSE only in order
-cancel_stream schedules delayed purge only
-stale heavy DATA is purged after linger if it is still stuck
-```
 
-Relevant knobs:
+## v72/v74 ordered reassembly and relay backlog throttle
 
 ```env
 YD_STREAM_REASSEMBLY=1
-YD_DISABLE_LANE_LOCK_WITH_REASSEMBLY=1
 YD_STREAM_REASSEMBLY_MAX_BYTES=134217728
 YD_STREAM_REASSEMBLY_MAX_STREAM_BYTES=67108864
-YD_PURGE_CLOSED_STREAM_DATA=1
-YD_DELAYED_PURGE_CLOSED_STREAMS=1
-YD_ORDER_CLOSE_AFTER_DATA=1
-YD_PURGE_CLOSED_STREAM_MIN_BYTES=262144
-YD_PURGE_CLOSED_STREAM_PRIORITY_MIN=3
-YD_PURGE_CLOSED_STREAM_LINGER_S=75
-YD_PURGE_EXTRA_STREAM_LINGER_S=90
-YD_PURGE_URGENT_LANE_ON_CLOSE=0
-YD_CANCELLED_STREAM_TTL_S=300
-```
 
-`FT_EOF`, `FT_CLOSE`, `FT_ERROR` are never removed by purge. Only DATA is purgeable, and only after the delayed purge window unless `YD_DELAYED_PURGE_CLOSED_STREAMS=0` is set.
-
-## Relay downstream backlog throttle
-
-v72 throttles upstream reads when the relay has already queued far more DATA than the local proxy has reported as delivered to the browser. This avoids downloading a huge media object into Yandex.Disk packs when the client side is slow or already gave up.
-
-```env
 YD_RELAY_DOWNSTREAM_BACKLOG_THROTTLE=1
 YD_RELAY_DOWNSTREAM_BACKLOG_MIN_BYTES=31457280
 YD_RELAY_DOWNSTREAM_BACKLOG_WINDOW_S=45
 YD_RELAY_DOWNSTREAM_BACKLOG_MAX_BYTES=268435456
-# Set a fixed byte limit instead of throughput-window mode:
+# Optional fixed cap:
 # YD_RELAY_DOWNSTREAM_BACKLOG_LIMIT_BYTES=31457280
 ```
 
-The status UI shows `Relay downstream backlog`, its current limit, and local delivery EWMA.
+## v73 remote upstream proxy
 
-## What to watch in UI
+Relay can now connect to actual websites through a remote HTTP/HTTPS proxy:
 
-- `Autotune`: WebDAV and REST PUT/GET speed, chosen pack, **applied data**, **applied extra**, skipped probes.
-- `Stream reassembly`: buffered frames/bytes and held EOF/CLOSE should usually stay near zero; short spikes are normal when REST extra beats WebDAV data.
-- `Writer lanes`: `pending`, `in-flight PUT`, `purged / cancels`, `max pack`, `wire pack bytes`, `DATA payload`.
-- `delayed_purge_tasks`: should rise briefly after closes and then fall.
-- `429`: should stay 0. If it grows, lower `YD_WEBDAV_RPS` or set `YD_WEBDAV_FULL_DUPLEX_RPS=0`.
-- `pending`: DATA waiting for PUT. Some pending bytes are normal during video, but they should drain.
+```env
+YD_RELAY_UPSTREAM_PROXY=http://user:pass@proxy.example.com:3128
+# or TLS-to-proxy:
+# YD_RELAY_UPSTREAM_PROXY=https://user:pass@proxy.example.com:443
+```
 
-## Notes
+The resulting path is:
 
-- REST reads are still disabled by default. WebDAV polling is usually better because REST download requires URL indirection.
-- Bulk detection is behavioral: large next frame, total bytes, recent bytes, downstream/client ratio and writer pending bytes. No hostname regex is required.
-- Change `YD_RUN` for a clean run on both endpoints.
+```text
+browser/client <-> local_proxy <-> Yandex.Disk packs <-> relay_worker <-> remote HTTP proxy <-> actual website
+```
+
+The relay uses HTTP `CONNECT host:port` for every upstream tunnel, which is correct for browser CONNECT traffic and HTTPS websites.
+
+## v73 safe Yandex.Disk cleanup
+
+Consumed transport packs are deleted after successful read+decode:
+
+```env
+YD_CLEANUP_PACK_AFTER_READ=1
+YD_CLEANUP_PACK_AFTER_READ_DELAY_S=0.2
+YD_CLEANUP_PACK_DELETE_RETRIES=3
+```
+
+This does not delete queued/unread packs, so it should not break active streams. It only removes pack files that the receiver has already decoded. Use a fresh `YD_RUN=prod-v74-001` on both sides for a clean run.
+
+
+## v74 directional extra lane autotune
+
+v74 chooses PUT and GET backends independently:
+
+```text
+extra write backend: selected from WebDAV PUT vs REST PUT
+extra read backend:  selected from WebDAV GET vs REST GET
+```
+
+This fixes the case where local_proxy has good REST PUT but bad/zero REST GET:
+local can still write extra via REST, but read relay->local extra packs through
+WebDAV. Relay also watches local status and caps relay->local extra pack size if
+local reports that it is not reading extra through REST.
+
+Useful knobs:
+
+```env
+YD_DATA_LANE_READ_AUTOTUNE=1
+YD_REST_PREFER_GET_RATIO=1.15
+YD_AUTO_REST_READ_MODE=extra-rest
+YD_EXTRA_CAP_WHEN_ANY_WEBDAV=1
+YD_EXTRA_MIXED_WEBDAV_MAX_PACK_BYTES=2097152
+YD_PEER_WEBDAV_EXTRA_MAX_PACK_BYTES=2097152
+```
+
+If both PUT and GET are REST, REST extra packs may stay large (for example ~5
+MiB from measured throughput and the 50s budget). If any selected operation is
+WebDAV, v74 caps extra packs to a moderate mixed-backend size by default.

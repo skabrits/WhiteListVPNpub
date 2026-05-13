@@ -45,8 +45,10 @@ from yd_transport import (
     maybe_autotune_webdav,
     maybe_autotune_rest,
     choose_data_write_backend,
+    choose_data_read_backend,
     autotune_snapshot,
     apply_autotune_lane_policy,
+    apply_autotune_lane_policy_v74,
     per_process_rps,
     run_name,
     setup_logging,
@@ -87,7 +89,7 @@ def data_lane_backend(kind: str) -> str:
     raw = (
         os.getenv(f"YD_DATA_LANE_{kind.upper()}_BACKEND")
         or os.getenv("YD_DATA_LANE_BACKEND")
-        or ("auto" if kind == "write" else "webdav")
+        or ("auto" if (kind == "write" or bool_env("YD_DATA_LANE_READ_AUTOTUNE", True)) else "webdav")
     ).strip().lower()
     if raw not in {"auto", "webdav", "rest", "extra-rest"}:
         logging.warning("unknown YD_DATA_LANE_%s_BACKEND=%r; using auto", kind.upper(), raw)
@@ -144,22 +146,66 @@ def bulk_read_target_bytes() -> int:
     return int_env("YD_DATA_BULK_READ_TARGET_BYTES", int_env("YD_BULK_READ_TARGET_BYTES", 4 * 1024 * 1024))
 
 
-async def open_upstream_connection(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """Open upstream TCP robustly on Windows.
+def _upstream_proxy_raw() -> str:
+    raw = os.getenv("YD_RELAY_UPSTREAM_PROXY") or os.getenv("YD_UPSTREAM_PROXY") or ""
+    # Do not accidentally inherit system HTTPS_PROXY by default: that can route
+    # Yandex transport itself or localhost diagnostics through an unexpected
+    # corporate proxy.  Enable explicitly when desired.
+    if not raw and bool_env("YD_RELAY_UPSTREAM_PROXY_FROM_ENV", False):
+        raw = os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY") or os.getenv("https_proxy") or os.getenv("http_proxy") or ""
+    return raw.strip()
 
-    WinError 121 ("semaphore timeout period has expired") is commonly seen as
-    a slow/broken connect/read path on Windows.  For public HTTPS hosts it is
-    often caused by bad IPv6 or a stuck connect attempt.  Try IPv4 first with a
-    short timeout, then fall back to normal resolver if explicitly allowed.
+
+def upstream_proxy_status() -> dict:
+    raw = _upstream_proxy_raw()
+    if not raw:
+        return {"enabled": False}
+    try:
+        from urllib.parse import urlsplit
+        u = urlsplit(raw if "://" in raw else "http://" + raw)
+        host = u.hostname or ""
+        port = u.port or (443 if u.scheme == "https" else 8080)
+        return {"enabled": True, "scheme": u.scheme or "http", "host": host, "port": port, "auth": bool(u.username)}
+    except Exception as exc:
+        return {"enabled": True, "error": repr(exc)[:200]}
+
+
+def _authority_for_connect(host: str, port: int) -> str:
+    # CONNECT authority needs brackets for IPv6 literals.
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
+async def open_upstream_connection(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Open upstream TCP robustly, optionally through a remote HTTP proxy.
+
+    Architecture with proxy enabled:
+      local_proxy <-> Yandex.Disk transport <-> relay_worker
+      relay_worker <-> remote HTTP/HTTPS proxy <-> actual website
+
+    For raw TCP tunnels the relay always uses HTTP CONNECT to the remote proxy,
+    regardless of whether the final destination is port 80 or 443.  This is the
+    correct proxy primitive for CONNECT-based browser traffic.
     """
+    import base64
+    import ssl
+    from urllib.parse import unquote, urlsplit
+
     total_timeout = float_env("YD_UPSTREAM_CONNECT_TIMEOUT", 30.0)
     ipv4_first = bool_env("YD_UPSTREAM_IPV4_FIRST", os.name == "nt")
     fallback = bool_env("YD_UPSTREAM_CONNECT_FALLBACK_UNSPEC", True)
     last_exc: Optional[BaseException] = None
 
-    async def _connect(**kw):
+    async def _connect_direct(dst_host: str, dst_port: int, *, use_tls: bool = False, server_hostname: Optional[str] = None, **kw):
         timeout = kw.pop("_timeout", total_timeout)
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, **kw), timeout=timeout)
+        ssl_ctx = None
+        if use_tls:
+            ssl_ctx = ssl.create_default_context()
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(dst_host, dst_port, ssl=ssl_ctx, server_hostname=server_hostname if use_tls else None, **kw),
+            timeout=timeout,
+        )
         sock = writer.get_extra_info("socket")
         if sock is not None:
             try:
@@ -172,25 +218,93 @@ async def open_upstream_connection(host: str, port: int) -> tuple[asyncio.Stream
                 pass
         return reader, writer
 
-    if ipv4_first:
+    async def _open_direct(dst_host: str, dst_port: int, *, use_tls: bool = False, server_hostname: Optional[str] = None):
+        nonlocal last_exc
+        if ipv4_first and not use_tls:
+            try:
+                return await _connect_direct(dst_host, dst_port, family=socket.AF_INET, _timeout=min(float_env("YD_UPSTREAM_IPV4_CONNECT_TIMEOUT", 12.0), total_timeout))
+            except Exception as exc:
+                last_exc = exc
+                logging.debug("IPv4 upstream connect failed for %s:%s: %r", dst_host, dst_port, exc)
+                if not fallback:
+                    raise
         try:
-            return await _connect(family=socket.AF_INET, _timeout=min(float_env("YD_UPSTREAM_IPV4_CONNECT_TIMEOUT", 12.0), total_timeout))
-        except Exception as exc:
-            last_exc = exc
-            logging.debug("IPv4 upstream connect failed for %s:%s: %r", host, port, exc)
-            if not fallback:
-                raise
-    try:
-        kwargs = {}
-        if bool_env("YD_UPSTREAM_HAPPY_EYEBALLS", True):
-            kwargs.update({"happy_eyeballs_delay": float_env("YD_UPSTREAM_HAPPY_EYEBALLS_DELAY", 0.25), "interleave": 1})
-        return await _connect(**kwargs)
-    except TypeError:
-        return await _connect()
-    except Exception:
-        if last_exc is not None and not fallback:
-            raise last_exc
-        raise
+            kwargs = {}
+            if bool_env("YD_UPSTREAM_HAPPY_EYEBALLS", True) and not use_tls:
+                kwargs.update({"happy_eyeballs_delay": float_env("YD_UPSTREAM_HAPPY_EYEBALLS_DELAY", 0.25), "interleave": 1})
+            return await _connect_direct(dst_host, dst_port, use_tls=use_tls, server_hostname=server_hostname, **kwargs)
+        except TypeError:
+            return await _connect_direct(dst_host, dst_port, use_tls=use_tls, server_hostname=server_hostname)
+        except Exception:
+            if last_exc is not None and not fallback:
+                raise last_exc
+            raise
+
+    proxy = _upstream_proxy_raw()
+    if not proxy:
+        return await _open_direct(host, port)
+
+    u = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    scheme = (u.scheme or "http").lower()
+    if scheme not in ("http", "https"):
+        raise OSError(f"unsupported YD_RELAY_UPSTREAM_PROXY scheme: {scheme!r}; use http:// or https://")
+    proxy_host = u.hostname
+    if not proxy_host:
+        raise OSError("YD_RELAY_UPSTREAM_PROXY has no hostname")
+    proxy_port = u.port or (443 if scheme == "https" else 8080)
+    proxy_timeout = float_env("YD_RELAY_UPSTREAM_PROXY_CONNECT_TIMEOUT", total_timeout)
+
+    reader, writer = await _open_direct(proxy_host, proxy_port, use_tls=(scheme == "https"), server_hostname=proxy_host)
+    authority = _authority_for_connect(host, int(port))
+    headers = [
+        f"CONNECT {authority} HTTP/1.1",
+        f"Host: {authority}",
+        "Proxy-Connection: keep-alive",
+        "Connection: keep-alive",
+        "User-Agent: yd-webdav-pack-proxy/73",
+    ]
+    if u.username is not None:
+        user = unquote(u.username or "")
+        pwd = unquote(u.password or "") if u.password is not None else ""
+        token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+        headers.append(f"Proxy-Authorization: Basic {token}")
+    req = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii")
+    writer.write(req)
+    await writer.drain()
+
+    buf = b""
+    deadline = time.monotonic() + proxy_timeout
+    while b"\r\n\r\n" not in buf:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            raise TimeoutError(f"upstream proxy CONNECT timeout for {authority} via {proxy_host}:{proxy_port}")
+        chunk = await asyncio.wait_for(reader.read(4096), timeout=min(left, 5.0))
+        if not chunk:
+            writer.close()
+            raise OSError(f"upstream proxy closed while CONNECTing {authority}")
+        buf += chunk
+        if len(buf) > int_env("YD_RELAY_UPSTREAM_PROXY_MAX_HEADER", 65536):
+            writer.close()
+            raise OSError("upstream proxy CONNECT response header too large")
+
+    header = buf.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1", "replace")
+    status_line = header.splitlines()[0] if header.splitlines() else ""
+    parts = status_line.split()
+    code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+    if code < 200 or code >= 300:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        raise OSError(f"upstream proxy CONNECT {authority} failed: {status_line}")
+    logging.debug("upstream proxy CONNECT ok %s via %s://%s:%s", authority, scheme, proxy_host, proxy_port)
+    return reader, writer
 
 
 @dataclass
@@ -293,13 +407,7 @@ class RelayStream:
                 await self.relay.to_local.send(FT_ERROR, self.sid, msg.encode("utf-8", "replace"), priority=0)
             self.relay.frames_to_local += 1
         finally:
-            final_reason = self.close_reason or self.state or "finished"
-            graceful = final_reason in {"upstream-eof", "client-eof"}
-            # On graceful completion, _tcp_to_pack has already queued FT_EOF after
-            # the last DATA chunk.  Sending an extra urgent FT_CLOSE here would
-            # overtake DATA/EOF on data or extra lanes and make the local endpoint
-            # close before the tail arrives.
-            await self.close(send_close=not graceful, reason=final_reason, purge_pending=not graceful)
+            await self.close(send_close=True, reason=self.close_reason or self.state or "finished")
 
     async def _pack_to_tcp(self) -> None:
         while not self.closed:
@@ -447,7 +555,7 @@ class RelayStream:
             await self.queue.put(None)
             self.touch()
 
-    async def close(self, *, send_close: bool, reason: str = "finished", purge_pending: bool = True) -> None:
+    async def close(self, *, send_close: bool, reason: str = "finished") -> None:
         if self.closed:
             return
         self.closed = True
@@ -475,15 +583,10 @@ class RelayStream:
             "closed_at": time.time(),
         })
         self.relay.closed_recent = self.relay.closed_recent[-120:]
-        # Do not let stale video DATA for a dead/aborted stream occupy WebDAV
-        # packs.  But never purge on graceful upstream EOF/client EOF: those
-        # queued DATA frames are the valid response tail, especially on the
-        # extra REST lane where large frames are intentionally delayed behind
-        # normal traffic.
-        if purge_pending:
-            removed = await self.relay.to_local.cancel_stream(self.sid)
-            if removed:
-                logging.debug("sid=%s dropped %d stale outgoing frames before close", self.sid, removed)
+        # Do not let stale video DATA for a dead stream occupy WebDAV packs.
+        removed = await self.relay.to_local.cancel_stream(self.sid)
+        if removed:
+            logging.debug("sid=%s dropped %d stale outgoing frames before close", self.sid, removed)
         if send_close:
             await self.relay.to_local.send(FT_CLOSE, self.sid, priority=0)
             self.relay.frames_to_local += 1
@@ -515,17 +618,17 @@ class Relay:
         self.negative_dns_cache: Dict[str, float] = {}
         self.local_status: Optional[dict] = None
         self.closed_recent: list[dict] = []
+        self.reassembler = StreamReassembler("local_to_relay")
+        self.early_stream_frames: Dict[int, list[Frame]] = {}
+        self.early_stream_bytes = 0
+        self.total_early_stream_frames = 0
+        self.total_replayed_early_stream_frames = 0
         self.local_delivered_to_client = 0
         self.local_delivery_status_at = 0.0
         self.local_delivery_ewma_bps = 0.0
         self._last_delivery_sample_bytes = 0
         self._last_delivery_sample_at = 0.0
         self._last_backlog_log_at = 0.0
-        self.reassembler = StreamReassembler("local_to_relay")
-        self.early_stream_frames: Dict[int, list[Frame]] = {}
-        self.early_stream_bytes = 0
-        self.total_early_stream_frames = 0
-        self.total_replayed_early_stream_frames = 0
 
     def _update_local_delivery_status(self, status: dict) -> None:
         try:
@@ -546,9 +649,6 @@ class Relay:
         self._last_delivery_sample_at = ts
 
     def downstream_backlog_bytes(self) -> int:
-        # bytes_to_local is DATA accepted from upstream and queued into the pack
-        # transport.  local_delivered_to_client is what local_proxy has actually
-        # written to the browser/socket according to its status frame.
         if self.local_delivery_status_at <= 0:
             return 0
         return max(0, int(self.bytes_to_local) - int(self.local_delivered_to_client))
@@ -576,10 +676,7 @@ class Relay:
             now = time.monotonic()
             if now - self._last_backlog_log_at >= float_env("YD_RELAY_DOWNSTREAM_BACKLOG_LOG_INTERVAL_S", 5.0):
                 self._last_backlog_log_at = now
-                logging.info(
-                    "sid=%s throttling upstream read: downstream backlog=%s limit=%s delivered_ewma=%.1f KiB/s",
-                    sid, backlog, limit, self.local_delivery_ewma_bps / 1024.0,
-                )
+                logging.info("sid=%s throttling upstream read: downstream backlog=%s limit=%s delivered_ewma=%.1f KiB/s", sid, backlog, limit, self.local_delivery_ewma_bps / 1024.0)
             await asyncio.sleep(max(0.01, float_env("YD_RELAY_DOWNSTREAM_BACKLOG_SLEEP_MS", 100.0) / 1000.0))
 
     def _remember_early_frame(self, frame: Frame) -> None:
@@ -607,6 +704,30 @@ class Relay:
             elif frame.typ == FT_CLOSE:
                 await st.close(send_close=False, reason="client-close")
 
+    def _apply_peer_extra_read_policy(self) -> None:
+        """Runtime guard for relay->local extra packs.
+
+        Relay chooses its own write/read backends at startup, but the actual
+        reader for relay_to_local extra packs is local_proxy.  If local_proxy
+        reports that REST GET is bad and it reads extra through WebDAV, cap
+        relay's outgoing extra pack size to a mixed-backend value.
+        """
+        try:
+            at = (self.local_status or {}).get("autotune") or {}
+            peer_rb = str(at.get("data_read_backend") or at.get("extra_read_backend") or "").lower()
+            peer_rest_get = float(at.get("rest_get_mib_s") or ((at.get("rest") or {}).get("best_get_mib_s") or 0.0))
+            extra = getattr(self.to_local, "extra", None)
+            if extra is None:
+                return
+            if peer_rb not in {"rest", "extra-rest"} or peer_rest_get <= 0:
+                cap = int_env("YD_PEER_WEBDAV_EXTRA_MAX_PACK_BYTES", int_env("YD_EXTRA_MIXED_WEBDAV_MAX_PACK_BYTES", 2 * 1024 * 1024))
+                if getattr(extra, "max_pack_bytes", cap) > cap:
+                    old = extra.max_pack_bytes
+                    extra.max_pack_bytes = cap
+                    logging.info("peer local extra reader is %s/rest_get=%.3f; capped relay extra pack %s -> %s", peer_rb or "unknown", peer_rest_get, old, cap)
+        except Exception as exc:
+            logging.debug("peer extra read policy failed: %r", exc)
+
     async def incoming_loop(self) -> None:
         while True:
             frames = await self.from_local.next_frames()
@@ -618,6 +739,7 @@ class Relay:
                         try:
                             self.local_status = json.loads(frame.payload.decode("utf-8", "replace"))
                             self._update_local_delivery_status(self.local_status)
+                            self._apply_peer_extra_read_policy()
                         except Exception as exc:
                             logging.debug("bad local status frame: %r", exc)
                         continue
@@ -635,7 +757,6 @@ class Relay:
                             self.frames_to_local += 1
                             continue
                         cache_key = f"{host.lower().rstrip('.')}: {port}"
-                        # typo-compatible lookup is intentionally repeated below with the canonical key.
                         cache_key = f"{host.lower().rstrip('.')}:{port}"
                         cached_until = self.negative_dns_cache.get(cache_key, 0.0)
                         if cached_until > time.monotonic():
@@ -713,6 +834,7 @@ class Relay:
             "run": self.run,
             "base": self.base,
             "transport": "pack-log",
+            "upstream_proxy": upstream_proxy_status(),
             "summary": {
                 "active": len(active),
                 "opened": self.opened_total,
@@ -732,6 +854,13 @@ class Relay:
             "writer": self.to_local.snapshot(),
             "reader": self.from_local.snapshot(),
             "reassembly": self.reassembler.snapshot(),
+            "downstream_backlog": {
+                "bytes": self.downstream_backlog_bytes(),
+                "limit_bytes": self.downstream_backlog_limit_bytes(),
+                "local_delivered_to_client": self.local_delivered_to_client,
+                "relay_bytes_to_local": self.bytes_to_local,
+                "delivery_ewma_bps": self.local_delivery_ewma_bps,
+            },
             "early_stream_buffer": {
                 "streams": len(self.early_stream_frames),
                 "frames": sum(len(v) for v in self.early_stream_frames.values()),
@@ -740,13 +869,6 @@ class Relay:
                 "total_replayed": self.total_replayed_early_stream_frames,
             },
             "limits": {"max_streams": self.max_streams, "free_stream_slots": getattr(self.sem, "_value", None)},
-            "downstream_backlog": {
-                "bytes": self.downstream_backlog_bytes(),
-                "limit_bytes": self.downstream_backlog_limit_bytes(),
-                "local_delivered_to_client": self.local_delivered_to_client,
-                "relay_bytes_to_local": self.bytes_to_local,
-                "delivery_ewma_bps": self.local_delivery_ewma_bps,
-            },
             "active": active[:250],
             "recent_closed": list(reversed(self.closed_recent[-80:])),
             "local": local,
@@ -792,7 +914,7 @@ HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Yandex WebDAV Pack Proxy</title>
 <style>
-:root{color-scheme:dark}body{font-family:system-ui,-apple-system,Segoe UI,Arial,sans-serif;margin:18px;background:#0b1020;color:#e7ecff}a{color:#9ecbff}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:12px 0}.card{background:#141b33;border:1px solid #263355;border-radius:14px;padding:10px 12px;min-width:0}.card .v{font-size:23px;font-weight:750;line-height:1.12;overflow:hidden;text-overflow:ellipsis}.card .muted{font-size:12px;line-height:1.35}.muted{color:#9aa7cc}table{border-collapse:collapse;width:100%;font-size:13px;background:#11182d;border-radius:12px;overflow:hidden}th,td{border-bottom:1px solid #263355;padding:6px 8px;text-align:left;white-space:nowrap}th{background:#1a2442}.bad{color:#ff9898}.ok{color:#9dffa8}.warn{color:#ffe08a}.section{margin-top:16px}code{background:#11182d;padding:2px 5px;border-radius:6px}.pill{border-radius:999px;padding:2px 7px;background:#253153}.bg{color:#9aa7cc}.bootstrap{color:#ffe08a}.closed{color:#9aa7cc}
+:root{color-scheme:dark}body{font-family:system-ui,-apple-system,Segoe UI,Arial,sans-serif;margin:18px;background:#0b1020;color:#e7ecff}a{color:#9ecbff}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:10px;margin:12px 0}.card{background:#141b33;border:1px solid #263355;border-radius:14px;padding:12px}.card .v{font-size:28px;font-weight:750}.muted{color:#9aa7cc}table{border-collapse:collapse;width:100%;font-size:13px;background:#11182d;border-radius:12px;overflow:hidden}th,td{border-bottom:1px solid #263355;padding:6px 8px;text-align:left;white-space:nowrap}th{background:#1a2442}.bad{color:#ff9898}.ok{color:#9dffa8}.warn{color:#ffe08a}.section{margin-top:18px}code{background:#11182d;padding:2px 5px;border-radius:6px}.pill{border-radius:999px;padding:2px 7px;background:#253153}.bg{color:#9aa7cc}.bootstrap{color:#ffe08a}.closed{color:#9aa7cc}
 </style>
 </head>
 <body>
@@ -813,30 +935,22 @@ async function load(){
  html+='<div class="cards">';
  html+='<div class="card"><div class="muted">Relay active</div><div class="v">'+(q.active||0)+'</div><div class="muted">opened '+(q.opened||0)+' · closed '+(q.closed||0)+' · rejected '+(q.rejected||0)+' · expected '+(q.expected_open_failures||0)+'</div></div>';
  html+='<div class="card"><div class="muted">Local active</div><div class="v">'+(ls.active??'–')+'</div><div class="muted">opened '+(ls.opened??'–')+' · closed '+(ls.closed??'–')+'</div></div>';
- html+='<div class="card"><div class="muted">Disk effective RPS</div><div class="v '+((w.total_429||0)>0?'warn':'ok')+'">'+f(w.effective_rps)+'</div><div class="muted">configured '+f(w.configured_rps)+' · 429 '+(w.total_429||0)+' · req '+(w.total_requests||0)+'</div></div>';
+ html+='<div class="card"><div class="muted">WebDAV effective RPS</div><div class="v '+((w.total_429||0)>0?'warn':'ok')+'">'+f(w.effective_rps)+'</div><div class="muted">configured '+f(w.configured_rps)+' · 429 '+(w.total_429||0)+' · req '+(w.total_requests||0)+'</div></div>';
  html+='<div class="card"><div class="muted">Transport bytes</div><div class="v">'+b(q.bytes_to_local)+'</div><div class="muted">to local · '+b(q.bytes_from_local)+' from local</div></div>';
  html+='<div class="card"><div class="muted">Pack seq</div><div class="v">'+((s.reader||{}).next_seq||0)+' / '+((s.writer||{}).next_seq||0)+'</div><div class="muted">read / write · writer q '+((s.writer||{}).queue||0)+' · pending '+b((s.writer||{}).pending_data_bytes||0)+' · bulk '+((s.writer||{}).inferred_bulk_streams||0)+' · split '+((s.writer||{}).total_resplit||0)+' · merged '+((s.writer||{}).total_merged_frames||0)+'</div></div>';
- const db=s.downstream_backlog||{}; html+='<div class="card"><div class="muted">Relay downstream backlog</div><div class="v '+((db.bytes||0)>(db.limit_bytes||Infinity)?'warn':'ok')+'">'+b(db.bytes||0)+'</div><div class="muted">limit '+b(db.limit_bytes||0)+' · delivered '+b(db.local_delivered_to_client||0)+' · ewma '+b(db.delivery_ewma_bps||0)+'/s</div></div>';
- const rr=s.reassembly||{}, lr=(l||{}).reassembly||{}; html+='<div class="card"><div class="muted">Stream reassembly</div><div class="v '+(((rr.buffered_bytes||0)+(lr.buffered_bytes||0))?'warn':'ok')+'">'+b((rr.buffered_bytes||0)+(lr.buffered_bytes||0))+'</div><div class="muted">relay '+(rr.buffered_frames||0)+'f / local '+(lr.buffered_frames||0)+'f · held EOF/CLOSE '+((rr.pending_controls||0)+(lr.pending_controls||0))+'</div></div>';
- html+='</div>';
- const at=s.autotune||{}, lat=(l||{}).autotune||{};
- function atLine(x){
-   const phase=x.phase||((x.failed||x.timed_out)?'failed':(x.enabled?'done':'off'));
-   const prog=x.current_probe?('p'+x.current_probe+'/'+(x.total_probes||'?')+' '+b(x.current_size||0)):'';
-   const skip=(x.skipped_probes||[]).length;
-   return esc(phase)+(prog?' · '+prog:'')+(skip?' · skipped '+skip:'');
+ const at=s.autotune||{}; if(at.enabled){
+   const phase=at.phase||((at.failed||at.timed_out)?'failed':'done');
+   const probe=(at.current_probe?(' · probe '+at.current_probe+'/'+(at.total_probes||'?')):'');
+   const sz=at.current_size?(' · size '+b(at.current_size)):'';
+   const pe=at.phase_elapsed_s?(' · '+f(at.phase_elapsed_s)+'s in phase'):'';
+   const perf=(at.best_put_mib_s||at.best_get_mib_s)?('put '+speedMiB(at.best_put_mib_s)+' · get '+speedMiB(at.best_get_mib_s)+' · '):'';
+   html+='<div class="card"><div class="muted">Autotune</div><div class="v">'+esc(phase)+'</div><div class="muted">pack '+b(at.chosen_pack_bytes||0)+' · '+perf+'429 '+(at['429_seen']||0)+probe+sz+pe+'</div></div>';
  }
- function putget(x){ return (x&&(x.best_put_mib_s||x.best_get_mib_s)) ? ('put '+speedMiB(x.best_put_mib_s)+' / get '+speedMiB(x.best_get_mib_s)) : '–'; }
- const atRows=[];
- function addAt(name,x){ if(!x || !(x.enabled || x.rest || x.data_write_backend)) return; const rest=x.rest||{}; atRows.push(row([name, atLine(x), putget(x), putget(rest), esc(x.data_write_backend||''), b(x.chosen_pack_bytes||0), b(rest.chosen_pack_bytes||0), b(x.applied_data_pack_bytes||0), b(x.applied_extra_pack_bytes||0), String((x['429_seen']||0)+(rest['429_seen']||0))])); }
- addAt('relay', at); addAt('local', lat);
- if(atRows.length) html+='<div class="section"><h2>Autotune</h2>'+table(['endpoint','phase','WebDAV speed','REST speed','decision','WebDAV pack','REST pack','applied data','applied extra','429'], atRows)+'</div>';
+ html+='</div>';
  if(q.last_error) html+='<p class="bad"><b>Relay last error:</b> '+esc(q.last_error)+'</p>';
  if((s.writer||{}).last_error) html+='<p class="bad"><b>Writer:</b> '+esc(s.writer.last_error)+'</p>';
  if((s.reader||{}).last_error) html+='<p class="warn"><b>Reader:</b> '+esc(s.reader.last_error)+'</p>';
- const lockInfo='seq '+((s.writer||{}).total_seq_wrapped_data||0)+' DATA / '+((s.writer||{}).total_seq_wrapped_controls||0)+' ctl · locks '+((s.writer||{}).tracked_stream_data_lane_locks||0)+' · hits '+((s.writer||{}).total_lane_lock_hits||0);
- const reRows=[]; function addRe(name,x){ if(x) reRows.push(row([name,String(!!x.enabled),x.streams||0,x.buffered_streams||0,x.buffered_frames||0,b(x.buffered_bytes||0),x.pending_controls||0,x.total_released_frames||0,x.total_duplicate_frames||0,x.total_overflows||0,esc(x.last_error||'')])); } addRe('relay L→R',rr); addRe('local R→L',lr); html+='<div class="section"><h2>Stream reassembly</h2>'+table(['side','enabled','streams','buf streams','buf frames','buf bytes','held EOF/CLOSE','released','dups','overflows','last error'], reRows)+'</div>';
- const wl=(s.writer||{}).lanes||{}; if(Object.keys(wl).length){ const inpf=x=>x.inflight_put_started_at?b(x.inflight_put_bytes||0)+' / '+f(x.inflight_put_age_s||0)+'s':''; const pur=x=>b(x.total_purged_bytes||0)+' / '+(x.total_purged_frames||0)+'f / '+(x.total_inflight_put_cancels||0)+'c'; const dp=x=>(x.delayed_purge_tasks||0)+' active / '+(x.total_delayed_purge_scheduled||0)+' sch / '+(x.total_delayed_purge_executed||0)+' run / '+(x.total_delayed_purge_cancelled||0)+' cnl'; const laneRows=Object.keys(wl).map(k=>{const x=wl[k]||{}; return row([k,x.next_seq||0,x.queue||0,b(x.pending_data_bytes||0),inpf(x),pur(x),dp(x),b(x.max_pack_bytes||0),b(x.total_pack_bytes??x.total_bytes??0),b(x.total_data_payload_bytes||0),x.total_packs||0,x.total_frames||0,x.last_put_at?f(Date.now()/1000-x.last_put_at)+'s ago':'never']);}); html+='<div class="section"><h2>Writer lanes <span class="muted">'+lockInfo+'</span></h2>'+table(['lane','seq','queue','pending','in-flight PUT','purged / cancels','delayed purge','max pack','wire pack bytes','DATA payload','packs','frames','last put'], laneRows)+'</div>'; }
+ const wl=(s.writer||{}).lanes||{}; if(Object.keys(wl).length){ const inpf=x=>x.inflight_put_started_at?b(x.inflight_put_bytes||0)+' / '+f(x.inflight_put_age_s||0)+'s':''; const pur=x=>b(x.total_purged_bytes||0)+' / '+(x.total_purged_frames||0)+'f / '+(x.total_inflight_put_cancels||0)+'c'; const laneRows=Object.keys(wl).map(k=>{const x=wl[k]||{}; return row([k,x.next_seq||0,x.queue||0,b(x.pending_data_bytes||0),inpf(x),pur(x),b(x.max_pack_bytes||0),x.total_packs||0,x.total_frames||0,x.last_put_at?f(Date.now()/1000-x.last_put_at)+'s ago':'never']);}); html+='<div class="section"><h2>Writer lanes</h2>'+table(['lane','seq','queue','pending','in-flight PUT','purged / cancels','max pack','packs','frames','last put'], laneRows)+'</div>'; }
  html+='<div class="section"><h2>Relay active streams</h2>';
  html+=table(['sid','target','class','bulk*','state','age','idle','queue','client','server','frames'], (s.active||[]).map(x=>row([String(x.sid).slice(-8),esc(x.target),'<span class="pill '+(x.class==='background'?'bg':'')+'">'+esc(x.class)+'</span>',x.bulk?'yes':'', '<span class="'+stateCls(x.state)+'">'+esc(x.state)+'</span>',f(x.age_s)+'s',f(x.idle_s)+'s',x.queue||0,b(x.client_bytes),b(x.server_bytes),(x.client_frames||0)+'/'+(x.server_frames||0)])));
  html+='</div>';
@@ -903,7 +1017,7 @@ async def amain() -> None:
         rest_read = None
         if rest_available and write_backend_requested in {"auto", "rest", "extra-rest"}:
             rest_write = await stack.enter_async_context(RestDiskClient.from_env(timeout=float_env("YD_REST_TIMEOUT", float_env("YD_WEBDAV_TIMEOUT", 180.0)), rps=float_env("YD_REST_DATA_WRITE_RPS", directional_rps("write")), name="relay-rest-write-probe"))
-        if rest_available and (read_backend_requested == "rest" or write_backend_requested in {"auto", "rest", "extra-rest"}):
+        if rest_available and (read_backend_requested in {"auto", "rest", "extra-rest"} or write_backend_requested in {"auto", "rest", "extra-rest"}):
             rest_read = await stack.enter_async_context(RestDiskClient.from_env(timeout=float_env("YD_REST_TIMEOUT", float_env("YD_WEBDAV_TIMEOUT", 180.0)), rps=float_env("YD_REST_DATA_READ_RPS", directional_rps("read")), name="relay-rest-read"))
 
         data_write = dav_write
@@ -922,16 +1036,20 @@ async def amain() -> None:
         if rest_write is not None and write_backend_requested in {"auto", "rest", "extra-rest"}:
             await maybe_autotune_rest(rest_write, f"{base.rstrip('/')}/runs/{run}/_bench", role="relay")
         write_backend = choose_data_write_backend(write_backend_requested, rest_available=rest_write is not None, role="relay")
-        apply_autotune_lane_policy(write_backend, role="relay")
+        read_backend = choose_data_read_backend(read_backend_requested, rest_available=rest_read is not None, role="relay")
+        apply_autotune_lane_policy_v74(write_backend, read_backend, role="relay")
         if write_backend == "rest":
             data_write = rest_write or dav_write
         elif write_backend == "extra-rest":
-            extra_write = rest_write
-        if read_backend_requested == "rest":
+            extra_write = rest_write or dav_write
+        if read_backend == "rest":
             data_read = rest_read or dav_read
-        if write_backend == "extra-rest" and rest_read is not None:
-            extra_read = rest_read
-        read_backend = read_backend_requested
+        elif read_backend == "extra-rest":
+            extra_read = rest_read or dav_read
+        elif write_backend == "extra-rest":
+            # Writer may use REST for extra, while this side/peer reads those same
+            # pack objects through WebDAV because REST GET is bad or zero.
+            extra_read = dav_read
         status_ref.phase = "starting-relay"
         status_ref.message = "building transport writer/reader"
         if bool_env("YD_PRIORITY_LANES", True):
@@ -941,9 +1059,11 @@ async def amain() -> None:
                 await dav_write.ensure_dir(_d)
                 if data_write is not dav_write:
                     await data_write.ensure_dir(_d)
-            if extra_write is not None:
+            if extra_write is not None or extra_read is not None:
                 for _d in (f"{l2r}/extra", f"{r2l}/extra"):
-                    await extra_write.ensure_dir(_d)
+                    await dav_write.ensure_dir(_d)
+                    if extra_write is not None and extra_write is not dav_write:
+                        await extra_write.ensure_dir(_d)
 
         writer_cls = LaneWriter if bool_env("YD_PRIORITY_LANES", True) else PackWriter
         writer_kwargs = {"data_dav": data_write, "extra_dav": extra_write} if writer_cls is LaneWriter else {}
