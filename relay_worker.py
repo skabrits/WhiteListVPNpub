@@ -587,6 +587,7 @@ class RelayStream:
         })
         self.relay.closed_recent = self.relay.closed_recent[-120:]
         # Do not let stale video DATA for a dead stream occupy WebDAV packs.
+        self.relay.reassembler.prune_stream(self.sid)
         removed = await self.relay.to_local.cancel_stream(self.sid)
         if removed:
             logging.debug("sid=%s dropped %d stale outgoing frames before close", self.sid, removed)
@@ -799,6 +800,7 @@ class Relay:
                             self._remember_early_frame(frame)
                     elif frame.typ == FT_CLOSE:
                         st = self.streams.get(frame.stream_id)
+                        self.reassembler.prune_stream(frame.stream_id)
                         if st:
                             await st.close(send_close=False, reason="client-close")
                         else:

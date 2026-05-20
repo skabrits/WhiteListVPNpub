@@ -22,6 +22,7 @@ from typing import Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
+from aiohttp import web
 
 import sys
 
@@ -309,6 +310,7 @@ class LocalProxy:
         st.close_reason = reason
         st.state = "closed"
         self.closed_total += 1
+        self.reassembler.prune_stream(st.sid)
         removed = await self.to_relay.cancel_stream(st.sid)
         if removed:
             logging.debug("sid=%s dropped %d stale outgoing frames before close", st.sid, removed)
@@ -472,6 +474,47 @@ def parse_proxy_request(header: bytes) -> Tuple[str, str, int, bytes]:
     return "HTTP", host, port, request
 
 
+
+LOCAL_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>YD local proxy</title>
+<style>body{font-family:system-ui,Segoe UI,Arial,sans-serif;margin:24px;background:#111;color:#eee}a{color:#8cf}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.card,.section{background:#1b1b1b;border:1px solid #333;border-radius:12px;padding:14px}.muted{color:#aaa;font-size:12px}.v{font-size:28px;font-weight:700}.ok{color:#7fdb7f}.warn{color:#ffd166}.bad{color:#ff6b6b}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #333;padding:6px;text-align:left;font-size:13px}th{color:#aaa}.pill{padding:2px 6px;border-radius:99px;background:#333}.bg{background:#3b2f14}</style></head>
+<body><h1>YD local proxy</h1><div class="muted">Auto-refresh 2s · <a href="/api/status">raw JSON</a></div><div id="app">loading…</div>
+<script>
+function b(n){n=Number(n||0); if(n>1073741824)return(n/1073741824).toFixed(2)+' GiB'; if(n>1048576)return(n/1048576).toFixed(2)+' MiB'; if(n>1024)return(n/1024).toFixed(1)+' KiB'; return n+' B'}
+function f(n){return Number(n||0).toFixed(2)}
+function esc(s){return String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+function row(t){return '<tr>'+t.map(x=>'<td>'+x+'</td>').join('')+'</tr>'}
+function table(h,rs){return '<table><thead><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+(rs.length?rs.join(''):'<tr><td colspan="'+h.length+'" class="muted">empty</td></tr>')+'</tbody></table>'}
+async function load(){const r=await fetch('/api/status',{cache:'no-store'}); const s=await r.json(); const q=s.summary||{}, w=s.webdav||{}; let html='<div class="cards">';
+html+='<div class="card"><div class="muted">Active</div><div class="v">'+(q.active||0)+'</div><div class="muted">opened '+(q.opened||0)+' · closed '+(q.closed||0)+' · errors '+(q.errors||0)+'</div></div>';
+html+='<div class="card"><div class="muted">Browser ⇄ relay</div><div class="v">'+b(q.bytes_from_relay)+'</div><div class="muted">from relay · '+b(q.bytes_to_relay)+' to relay</div></div>';
+html+='<div class="card"><div class="muted">WebDAV effective RPS</div><div class="v '+((w.total_429||0)>0?'warn':'ok')+'">'+f(w.effective_rps)+'</div><div class="muted">configured '+f(w.configured_rps)+' · 429 '+(w.total_429||0)+' · req '+(w.total_requests||0)+'</div></div>';
+html+='<div class="card"><div class="muted">Reassembly</div><div class="v">'+b((s.reassembly||{}).buffered_bytes)+'</div><div class="muted">streams '+((s.reassembly||{}).streams||0)+' · pending controls '+((s.reassembly||{}).pending_controls||0)+'</div></div></div>';
+if(q.last_error) html+='<p class="bad"><b>Last error:</b> '+esc(q.last_error)+'</p>';
+const wl=(s.writer||{}).lanes||{}; if(Object.keys(wl).length){html+='<div class="section"><h2>Writer lanes</h2>'+table(['lane','seq','queue','pending','max pack','packs','last put'],Object.keys(wl).map(k=>{const x=wl[k]||{};return row([k,x.next_seq||0,x.queue||0,b(x.pending_data_bytes),b(x.max_pack_bytes),x.total_packs||0,x.last_put_at?f(Date.now()/1000-x.last_put_at)+'s ago':'never'])}))+'</div>'}
+html+='<div class="section"><h2>Active streams</h2>'+table(['sid','target','class','state','age','idle','client','server','frames'],(s.active||[]).map(x=>row([String(x.sid).slice(-8),esc(x.target),'<span class="pill '+(x.class==='background'?'bg':'')+'">'+esc(x.class)+'</span>',esc(x.state),f(x.age_s)+'s',f(x.idle_s)+'s',b(x.client_bytes),b(x.server_bytes),(x.client_frames||0)+'/'+(x.server_frames||0)])))+'</div>';
+html+='<div class="section"><h2>Recent closed</h2>'+table(['sid','target','duration','reason','client','server','error'],(s.recent_closed||[]).slice(0,50).map(x=>row([String(x.sid).slice(-8),esc(x.target),f(x.duration_s)+'s',esc(x.reason),b(x.client_bytes),b(x.server_bytes),esc(x.error)])))+'</div>';
+document.getElementById('app').innerHTML=html} load(); setInterval(load,2000);
+</script></body></html>"""
+
+async def start_status_ui(proxy: LocalProxy) -> web.AppRunner:
+    app = web.Application()
+
+    async def index(_request: web.Request) -> web.Response:
+        return web.Response(text=LOCAL_HTML, content_type="text/html")
+
+    async def api(_request: web.Request) -> web.Response:
+        return web.json_response(proxy.snapshot())
+
+    app.router.add_get("/", index)
+    app.router.add_get("/api/status", api)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    host = os.getenv("YD_LOCAL_STATUS_HOST", os.getenv("YD_STATUS_HOST", "127.0.0.1"))
+    port = int_env("YD_LOCAL_STATUS_PORT", 8897)
+    site = web.TCPSite(runner, host, port)
+    await site.start()
+    return runner
+
 async def amain() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description="Local HTTP proxy endpoint for Yandex WebDAV Pack Proxy")
@@ -575,6 +618,12 @@ async def amain() -> None:
         clients = unique_clients(dav_write, dav_read, data_write, data_read, extra_write, extra_read)
         proxy = LocalProxy(writer, reader, run=run, base=base, webdav_clients=clients)
         asyncio.create_task(proxy.incoming_loop(), name="relay-to-local")
+        if bool_env("YD_LOCAL_STATUS_UI", True):
+            try:
+                await start_status_ui(proxy)
+                logging.info("local status UI on http://%s:%s/", os.getenv("YD_LOCAL_STATUS_HOST", os.getenv("YD_STATUS_HOST", "127.0.0.1")), int_env("YD_LOCAL_STATUS_PORT", 8897))
+            except OSError as exc:
+                logging.warning("local status UI failed to bind: %r", exc)
         asyncio.create_task(proxy.status_loop(), name="local-status")
         server = await asyncio.start_server(proxy.handle_client, args.host, args.port, backlog=int_env("YD_PROXY_BACKLOG", 256))
         total_rps = sum(getattr(getattr(c, "limiter", None), "configured_rps", 0.0) for c in clients)

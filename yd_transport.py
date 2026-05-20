@@ -97,6 +97,24 @@ class StreamReassembler:
         self.max_total_bytes = int_env("YD_STREAM_REASSEMBLY_MAX_BYTES", 128 * 1024 * 1024)
         self.max_stream_bytes = int_env("YD_STREAM_REASSEMBLY_MAX_STREAM_BYTES", 64 * 1024 * 1024)
 
+    def prune_stream(self, sid: int) -> None:
+        """Drop all buffered DATA/control for a stream known to be closed locally."""
+        self._cleanup_stream(sid)
+
+    def prune_stale(self, max_age_s: Optional[float] = None) -> int:
+        """Drop pending EOF/CLOSE controls that waited too long for missing DATA.
+
+        This prevents an old out-of-order tail from pinning memory after a peer
+        restart or after the local socket has already disappeared.
+        """
+        if max_age_s is None:
+            max_age_s = float_env("YD_STREAM_REASSEMBLY_PENDING_TTL_S", 300.0)
+        now = time.monotonic()
+        stale = [sid for sid, (_typ, _payload, _end_seq, at) in self.pending_control.items() if now - at >= max_age_s]
+        for sid in stale:
+            self._cleanup_stream(sid)
+        return len(stale)
+
     def _cleanup_stream(self, sid: int) -> None:
         buf = self.buffers.pop(sid, None)
         if buf:
@@ -148,6 +166,7 @@ class StreamReassembler:
         return out
 
     def process(self, frame: Frame) -> List[Frame]:
+        self.prune_stale()
         if not stream_reassembly_enabled():
             return [frame]
         sid = frame.stream_id
@@ -216,6 +235,47 @@ def _set_env_default(name: str, value: object) -> None:
 
 def autotune_snapshot() -> dict:
     return dict(AUTOTUNE_RESULT)
+
+
+def _state_dir() -> str:
+    """Small local restart state for pack sequence counters.
+
+    This is intentionally local to each endpoint.  It does not make TCP streams
+    survive a process crash, but it prevents a restarted writer/reader from
+    going back to seq=0 and fighting already consumed pack logs.
+    """
+    return os.getenv("YD_STATE_DIR", ".yd-pack-proxy-state")
+
+
+def _state_key(name: str, packs_dir: str, kind: str) -> str:
+    raw = f"{kind}:{name}:{packs_dir}"
+    safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in raw)
+    return safe[-180:]
+
+
+def _load_seq_state(name: str, packs_dir: str, kind: str, default: int = 0) -> int:
+    if not bool_env("YD_PERSIST_PACK_SEQ", True):
+        return int(default)
+    try:
+        path = os.path.join(_state_dir(), _state_key(name, packs_dir, kind) + ".seq")
+        with open(path, "r", encoding="utf-8") as f:
+            return max(int(default), int((f.read() or "0").strip()))
+    except Exception:
+        return int(default)
+
+
+def _save_seq_state(name: str, packs_dir: str, kind: str, seq: int) -> None:
+    if not bool_env("YD_PERSIST_PACK_SEQ", True):
+        return
+    try:
+        os.makedirs(_state_dir(), exist_ok=True)
+        path = os.path.join(_state_dir(), _state_key(name, packs_dir, kind) + ".seq")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(str(max(0, int(seq))))
+        os.replace(tmp, path)
+    except Exception as exc:
+        logging.debug("failed to persist %s seq for %s: %r", kind, name, exc)
 
 
 @dataclass(slots=True)
@@ -781,6 +841,23 @@ def _adaptive_probe_size(nominal_size: int, results: list[dict], *, transport: s
     return adaptive, f"adaptive: estimated {estimated:.1f}s exceeds {max_s:.1f}s; using {adaptive}"
 
 
+async def _autotune_readback_with_retries(label: str, getter: Callable[[], object], expected: bytes, *, attempts: int, delay_s: float, progress: Callable, timeout_s: float) -> tuple[Optional[bytes], float, bool, list[str]]:
+    errors: list[str] = []
+    started = time.monotonic()
+    got: Optional[bytes] = None
+    for attempt in range(max(1, attempts)):
+        try:
+            got = await progress(f"{label} try {attempt + 1}/{max(1, attempts)}", getter(), timeout=timeout_s)
+            if got == expected:
+                return got, max(0.001, time.monotonic() - started), True, errors
+            errors.append("mismatch-or-empty" if got is not None else "missing")
+        except Exception as exc:
+            errors.append(repr(exc)[:300])
+        if attempt + 1 < max(1, attempts):
+            await asyncio.sleep(delay_s * (1.5 ** attempt) + random.random() * 0.05)
+    return got, max(0.001, time.monotonic() - started), False, errors
+
+
 async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str) -> dict:
     """Run startup WebDAV throughput probes and set sane runtime defaults.
 
@@ -878,10 +955,16 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
                 await _progress(f"PUT probe {idx + 1}/{len(sizes)} size={size}", dav.put_bytes(path, data), timeout=hard_timeout_s)
                 put_s = max(0.001, time.monotonic() - put_t0)
                 logging.info("autotune %s: PUT size=%s done in %.3fs (%.2f MiB/s)", role, size, put_s, size / put_s / (1024 * 1024))
-                get_t0 = time.monotonic()
-                got = await _progress(f"GET probe {idx + 1}/{len(sizes)} size={size}", dav.try_get_bytes(path), timeout=hard_timeout_s)
-                get_s = max(0.001, time.monotonic() - get_t0)
-                ok = got == data
+                attempts = int_env("YD_AUTOTUNE_READBACK_RETRIES", 3)
+                got, get_s, ok, readback_errors = await _autotune_readback_with_retries(
+                    f"GET probe {idx + 1}/{len(sizes)} size={size}",
+                    lambda: dav.try_get_bytes(path),
+                    data,
+                    attempts=attempts,
+                    delay_s=float_env("YD_AUTOTUNE_READBACK_RETRY_DELAY_S", 0.75),
+                    progress=_progress,
+                    timeout_s=hard_timeout_s,
+                )
             except AutotuneProbeTimeout as exc:
                 elapsed = max(0.001, time.monotonic() - put_t0)
                 result_i = {"size": size, "nominal_size": nominal_size, "sizing_reason": sizing_reason, "ok": False, "timed_out": True, "timeout_s": hard_timeout_s, "elapsed_s": elapsed, "error": str(exc), "put_s": elapsed, "get_s": 0.0, "put_bps": size / elapsed, "get_bps": 0.0}
@@ -897,7 +980,9 @@ async def maybe_autotune_webdav(dav: WebDAVClient, bench_dir: str, *, role: str)
                 "put_s": put_s,
                 "get_s": get_s,
                 "put_bps": size / put_s,
-                "get_bps": size / get_s,
+                "get_bps": size / get_s if ok else 0.0,
+                "readback_attempts": int_env("YD_AUTOTUNE_READBACK_RETRIES", 3),
+                "readback_errors": readback_errors if not ok else [],
             }
             results.append(result_i)
             AUTOTUNE_RESULT.update({
@@ -1082,10 +1167,15 @@ async def maybe_autotune_rest(rest: RestDiskClient, bench_dir: str, *, role: str
                 await _progress(f"REST PUT probe {idx + 1}/{len(sizes)} size={size}", rest.put_bytes(path, data), timeout=hard_timeout_s)
                 put_s = max(0.001, time.monotonic() - put_t0)
                 logging.info("autotune %s/rest: PUT size=%s done in %.3fs (%.2f MiB/s)", role, size, put_s, size / put_s / (1024 * 1024))
-                get_t0 = time.monotonic()
-                got = await _progress(f"REST GET probe {idx + 1}/{len(sizes)} size={size}", rest.try_get_bytes(path), timeout=hard_timeout_s)
-                get_s = max(0.001, time.monotonic() - get_t0)
-                ok = got == data
+                got, get_s, ok, readback_errors = await _autotune_readback_with_retries(
+                    f"REST GET probe {idx + 1}/{len(sizes)} size={size}",
+                    lambda: rest.try_get_bytes(path),
+                    data,
+                    attempts=int_env("YD_REST_AUTOTUNE_READBACK_RETRIES", int_env("YD_AUTOTUNE_READBACK_RETRIES", 3)),
+                    delay_s=float_env("YD_AUTOTUNE_READBACK_RETRY_DELAY_S", 0.75),
+                    progress=_progress,
+                    timeout_s=hard_timeout_s,
+                )
             except AutotuneProbeTimeout as exc:
                 elapsed = max(0.001, time.monotonic() - put_t0)
                 result_i = {"size": size, "nominal_size": nominal_size, "sizing_reason": sizing_reason, "ok": False, "timed_out": True, "timeout_s": hard_timeout_s, "elapsed_s": elapsed, "error": str(exc), "put_s": elapsed, "get_s": 0.0, "put_bps": size / elapsed, "get_bps": 0.0}
@@ -1094,7 +1184,7 @@ async def maybe_autotune_rest(rest: RestDiskClient, bench_dir: str, *, role: str
                 AUTOTUNE_RESULT["rest"] = dict(state)
                 logging.warning("autotune %s/rest: probe timed out: %s", role, exc)
                 break
-            result_i = {"size": size, "nominal_size": nominal_size, "sizing_reason": sizing_reason, "ok": ok, "put_s": put_s, "get_s": get_s, "put_bps": size / put_s, "get_bps": size / get_s}
+            result_i = {"size": size, "nominal_size": nominal_size, "sizing_reason": sizing_reason, "ok": ok, "put_s": put_s, "get_s": get_s, "put_bps": size / put_s, "get_bps": size / get_s if ok else 0.0, "readback_attempts": int_env("YD_REST_AUTOTUNE_READBACK_RETRIES", int_env("YD_AUTOTUNE_READBACK_RETRIES", 3)), "readback_errors": readback_errors if not ok else []}
             results.append(result_i)
             state.update({"completed_probes": len(results), "last_probe": result_i, "phase": "probe-done", "skipped_probes": skipped_probes})
             AUTOTUNE_RESULT["rest"] = dict(state)
@@ -1145,8 +1235,9 @@ def choose_data_write_backend(requested: str, *, rest_available: bool, role: str
     default winning-REST topology is three lanes: urgent+normal DATA on WebDAV,
     extra-large bulk DATA on REST.
     """
-    raw = (requested or "auto").strip().lower()
+    raw = (os.getenv("YD_FORCE_DATA_BACKEND") or requested or "auto").strip().lower()
     if raw in {"webdav", "rest", "extra-rest"}:
+        AUTOTUNE_RESULT.update({"data_write_backend": raw, "data_write_reason": "explicit"})
         return raw
     if raw not in {"auto", ""}:
         logging.warning("unknown DATA write backend %r; using auto", requested)
@@ -1210,7 +1301,7 @@ def choose_data_read_backend(requested: str, *, rest_available: bool, role: str 
     good but REST GET is zero or unstable on local_proxy.  This read policy uses
     WebDAV GET vs REST GET independently.
     """
-    raw = (requested or "auto").strip().lower()
+    raw = (os.getenv("YD_FORCE_DATA_BACKEND") or requested or "auto").strip().lower()
     if raw in {"webdav", "rest", "extra-rest"}:
         AUTOTUNE_RESULT.update({"data_read_backend": raw, "data_read_reason": "explicit"})
         return raw
@@ -1475,7 +1566,7 @@ class PackWriter:
         self.name = name
         self.data_wrap = data_wrap
         self.control_wrap = control_wrap
-        self.seq = 0
+        self.seq = _load_seq_state(name, self.packs_dir, "writer", 0)
         self.closed = False
         self.task: Optional[asyncio.Task] = None
         self.total_packs = 0
@@ -2191,6 +2282,7 @@ class PackWriter:
                         self.inflight_frames = []
                         self.inflight_rebuild_requested = False
                         self.seq += 1
+                        _save_seq_state(self.name, self.packs_dir, "writer", self.seq)
                         self.cond.notify_all()
                     logging.debug("PUT %s frames=%d bytes=%d", path, len(frames), len(payload))
                     break
@@ -2269,7 +2361,7 @@ class PackReader:
         self.hot_window = max(0.5, hot_window)
         self.max_poll = max(self.idle_poll, max_poll)
         self.name = name
-        self.seq = 0
+        self.seq = _load_seq_state(name, self.packs_dir, "reader", 0)
         self.hot_until = 0.0
         self.wake = asyncio.Event()
         self.total_packs = 0
@@ -2330,6 +2422,44 @@ class PackReader:
                     return
                 await asyncio.sleep(min(2.0, 0.2 * (attempt + 1)))
 
+    async def _try_resync_missing_prefix(self) -> bool:
+        """Best-effort restart recovery for readers without local seq state.
+
+        If a process restarts after consumed packs were deleted, seq=0 may be a
+        permanent hole while the opposite writer continues at a higher number.
+        After several misses, probe a small forward window and jump to the first
+        existing pack.  This is deliberately conservative and disabled when the
+        miss streak is short, so normal delayed PUTs are not skipped.
+        """
+        if not bool_env("YD_READER_RESYNC_MISSING_PREFIX", True):
+            return False
+        threshold = max(1, int_env("YD_READER_RESYNC_AFTER_MISSES", 20))
+        if self.empty_misses < threshold:
+            return False
+        window = max(0, int_env("YD_READER_RESYNC_SCAN_WINDOW", 256))
+        if window <= 0:
+            return False
+        for off in range(1, window + 1):
+            candidate = self.seq + off
+            path = f"{self.packs_dir}/{candidate:012d}.pack"
+            try:
+                data = await self.dav.try_get_bytes(path)
+            except WebDAVError:
+                return False
+            if data is None:
+                continue
+            try:
+                decode_pack(data)
+            except ValueError:
+                continue
+            logging.warning("%s reader resync: skipping missing pack prefix %s..%s, next existing=%s", self.name, self.seq, candidate - 1, candidate)
+            self.seq = candidate
+            _save_seq_state(self.name, self.packs_dir, "reader", self.seq)
+            self.empty_misses = 0
+            self.boost()
+            return True
+        return False
+
     def _current_delay(self) -> float:
         # Do not hammer GET <next>.pack forever while the other side is idle.
         # The first few misses after a boost are fast; then we back off.  This
@@ -2360,6 +2490,7 @@ class PackReader:
                     await self._sleep(0.15)
                     continue
                 self.seq += 1
+                _save_seq_state(self.name, self.packs_dir, "reader", self.seq)
                 self.total_packs += 1
                 self.total_frames += len(frames)
                 self.total_bytes += len(data)
@@ -2377,6 +2508,8 @@ class PackReader:
             # Compute delay from current hot/idle state instead; increment the
             # miss counter after computing it so the first miss after boost
             # remains fast.
+            if await self._try_resync_missing_prefix():
+                continue
             delay = self._current_delay()
             self.empty_misses += 1
             await self._sleep(delay)
