@@ -17,7 +17,7 @@ import random
 import socket
 import time
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -84,6 +84,8 @@ class ClientStream:
     closed: bool = False
     error: str = ""
     connect_accepted: bool = False
+    out_queue: asyncio.Queue[Optional[bytes]] = field(default_factory=lambda: asyncio.Queue(maxsize=int_env("YD_LOCAL_CLIENT_WRITE_QUEUE", 256)))
+    out_task: Optional[asyncio.Task] = None
 
 
 
@@ -180,6 +182,7 @@ class LocalProxy:
         self.next_sid += 1
         now = time.monotonic()
         st = ClientStream(self.next_sid, writer, asyncio.Event(), opened_at=now, last_activity=now)
+        st.out_task = asyncio.create_task(self.client_writer_loop(st), name=f"client-writer:{st.sid}")
         self.streams[st.sid] = st
         self.opened_total += 1
         self.from_relay.boost()
@@ -214,6 +217,7 @@ class LocalProxy:
             "pid": os.getpid(),
             "host": host_name(),
             "updated_at": time.time(),
+            "started_at": self.started_at,
             "uptime_s": now - self.started_mono,
             "run": self.run,
             "base": self.base,
@@ -246,6 +250,45 @@ class LocalProxy:
             except Exception as exc:
                 logging.debug("status publish failed: %r", exc)
             await asyncio.sleep(max(1.0, self.status_interval))
+
+    async def watchdog_loop(self) -> None:
+        """Close streams that never receive relay acknowledgement/data.
+
+        Lazy CONNECT is kept for latency, but it must not leave sockets in
+        bootstrap forever when the relay does not see OPEN or cannot answer.
+        """
+        while True:
+            timeout = max(5.0, float_env("YD_OPEN_TIMEOUT", 120.0))
+            now = time.monotonic()
+            for st in list(self.streams.values()):
+                if st.closed:
+                    continue
+                if st.state == "bootstrap" and now - st.opened_at > timeout:
+                    st.error = f"open timeout after {timeout:.1f}s; relay did not acknowledge stream"
+                    self.last_error = st.error
+                    self.error_total += 1
+                    logging.warning("sid=%s %s target=%s:%s", st.sid, st.error, st.host, st.port)
+                    await self.close_stream(st, notify=True, reason="open-timeout", notify_type=FT_CLOSE)
+            await asyncio.sleep(max(1.0, float_env("YD_WATCHDOG_INTERVAL", 2.0)))
+
+    async def client_writer_loop(self, st: ClientStream) -> None:
+        """Write relay->browser DATA without blocking the shared incoming loop."""
+        try:
+            while True:
+                payload = await st.out_queue.get()
+                if payload is None or st.closed:
+                    return
+                st.writer.write(payload)
+                await st.writer.drain()
+        except Exception as exc:
+            if not st.closed:
+                logging.debug("client writer failed sid=%s: %r", st.sid, exc)
+                try:
+                    await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
+                    self.frames_to_relay += 1
+                except Exception:
+                    pass
+                await self.close_stream(st, notify=False, reason="client-write-failed")
 
     async def incoming_loop(self) -> None:
         while True:
@@ -289,13 +332,12 @@ class LocalProxy:
                             st.server_bytes += len(frame.payload)
                             self.bytes_from_relay += len(frame.payload)
                             st.state = "open"
-                            st.writer.write(frame.payload)
-                            await st.writer.drain()
+                            st.out_queue.put_nowait(frame.payload)
                             self.from_relay.boost()
+                        except asyncio.QueueFull:
+                            await self.close_stream(st, notify=True, reason="client-write-queue-full", notify_type=FT_CLOSE)
                         except Exception:
-                            await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
-                            self.frames_to_relay += 1
-                            await self.close_stream(st, notify=False, reason="client-write-failed")
+                            await self.close_stream(st, notify=True, reason="client-write-failed", notify_type=FT_CLOSE)
                     elif frame.typ == FT_EOF:
                         st.opened.set()
                         await self.close_stream(st, notify=False, reason="remote-eof")
@@ -303,7 +345,7 @@ class LocalProxy:
                         st.opened.set()
                         await self.close_stream(st, notify=False, reason="remote-close")
 
-    async def close_stream(self, st: ClientStream, *, notify: bool, reason: str = "finished") -> None:
+    async def close_stream(self, st: ClientStream, *, notify: bool, reason: str = "finished", notify_type: int = FT_CLOSE) -> None:
         if st.closed:
             return
         st.closed = True
@@ -311,17 +353,33 @@ class LocalProxy:
         st.state = "closed"
         self.closed_total += 1
         self.reassembler.prune_stream(st.sid)
-        removed = await self.to_relay.cancel_stream(st.sid)
+        # If we are about to send EOF/CLOSE, preserve the current per-stream
+        # DATA sequence until the control frame is wrapped.  Forgetting it before
+        # send() makes CLOSE carry end_seq=0 and can make the peer close before
+        # already-sent DATA is released by reassembly.
+        forget_sequence = not notify
+        try:
+            removed = await self.to_relay.cancel_stream(st.sid, forget_sequence=forget_sequence)
+        except TypeError:
+            removed = await self.to_relay.cancel_stream(st.sid)
         if removed:
             logging.debug("sid=%s dropped %d stale outgoing frames before close", st.sid, removed)
         if notify:
-            await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
+            await self.to_relay.send(notify_type, st.sid, priority=0)
             self.frames_to_relay += 1
+        current = asyncio.current_task()
+        if st.out_task is not None and st.out_task is not current:
+            try:
+                st.out_queue.put_nowait(None)
+            except Exception:
+                pass
         try:
             st.writer.close()
             await st.writer.wait_closed()
         except Exception:
             pass
+        if st.out_task is not None and st.out_task is not current and not st.out_task.done():
+            st.out_task.cancel()
         self.streams.pop(st.sid, None)
         self.closed_recent.append({
             "sid": st.sid,
@@ -397,14 +455,12 @@ class LocalProxy:
                     # a useful half-close.  Tell relay to stop upstream reads
                     # immediately; otherwise it can keep receiving TLS/server
                     # data for a stream that local has already removed.
-                    await self.to_relay.send(FT_CLOSE if st.mode == "CONNECT" else FT_EOF, st.sid, priority=0)
-                    self.frames_to_relay += 1
+                    await self.close_stream(st, notify=True, reason="client-closed", notify_type=FT_CLOSE if st.mode == "CONNECT" else FT_EOF)
                     return
                 await self.send_client_data(st, data)
         except Exception as exc:
             logging.debug("client read failed sid=%s: %r", st.sid, exc)
-            await self.to_relay.send(FT_CLOSE, st.sid, priority=0)
-            self.frames_to_relay += 1
+            await self.close_stream(st, notify=True, reason="client-read-failed", notify_type=FT_CLOSE)
         finally:
             await self.close_stream(st, notify=False, reason="client-closed")
 
@@ -451,7 +507,7 @@ def parse_proxy_request(header: bytes) -> Tuple[str, str, int, bytes]:
         host, port = parse_host_port(target, 443)
         return "CONNECT", host, port, b""
 
-    parsed = urlsplit(target.decode("latin1"))
+    parsed = urlsplit(target)
     if parsed.scheme and parsed.hostname:
         host = parsed.hostname
         port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
@@ -467,10 +523,28 @@ def parse_proxy_request(header: bytes) -> Tuple[str, str, int, bytes]:
         if not host_header:
             raise ValueError("missing Host header")
         host, port = parse_host_port(host_header, 80)
-        path = target.decode("latin1") or "/"
+        path = target or "/"
 
-    filtered = [line for line in lines[1:] if not line.lower().startswith(b"proxy-connection:")]
-    request = f"{method} {path} {version}\r\n".encode("latin1") + b"\r\n".join(filtered)
+    hop_by_hop = {
+        b"connection", b"proxy-connection", b"proxy-authorization", b"proxy-authenticate",
+        b"keep-alive", b"te", b"trailer", b"transfer-encoding", b"upgrade",
+    }
+    connection_tokens: set[bytes] = set()
+    for line in lines[1:]:
+        if b":" not in line:
+            continue
+        name, value = line.split(b":", 1)
+        if name.strip().lower() == b"connection":
+            connection_tokens.update(tok.strip().lower() for tok in value.split(b",") if tok.strip())
+    filtered = []
+    for line in lines[1:]:
+        if not line or b":" not in line:
+            continue
+        name = line.split(b":", 1)[0].strip().lower()
+        if name in hop_by_hop or name in connection_tokens:
+            continue
+        filtered.append(line)
+    request = f"{method} {path} {version}\r\n".encode("latin1") + b"\r\n".join(filtered) + b"\r\n\r\n"
     return "HTTP", host, port, request
 
 
@@ -565,13 +639,21 @@ async def amain() -> None:
         read_backend = choose_data_read_backend(read_backend_requested, rest_available=rest_read is not None, role="local")
         apply_autotune_lane_policy_v74(write_backend, read_backend, role="local")
         if write_backend == "rest":
-            data_write = rest_write or dav_write
+            if rest_write is None:
+                raise SystemExit("write backend resolved to REST but REST writer is unavailable")
+            data_write = rest_write
         elif write_backend == "extra-rest":
-            extra_write = rest_write or dav_write
+            if rest_write is None:
+                raise SystemExit("write backend resolved to extra-rest but REST writer is unavailable")
+            extra_write = rest_write
         if read_backend == "rest":
-            data_read = rest_read or dav_read
+            if rest_read is None:
+                raise SystemExit("read backend resolved to REST but REST reader is unavailable")
+            data_read = rest_read
         elif read_backend == "extra-rest":
-            extra_read = rest_read or dav_read
+            if rest_read is None:
+                raise SystemExit("read backend resolved to extra-rest but REST reader is unavailable")
+            extra_read = rest_read
         elif write_backend == "extra-rest":
             # Writer may use REST for extra, while this side/peer reads those same
             # pack objects through WebDAV because REST GET is bad or zero.
@@ -625,6 +707,7 @@ async def amain() -> None:
             except OSError as exc:
                 logging.warning("local status UI failed to bind: %r", exc)
         asyncio.create_task(proxy.status_loop(), name="local-status")
+        asyncio.create_task(proxy.watchdog_loop(), name="local-watchdog")
         server = await asyncio.start_server(proxy.handle_client, args.host, args.port, backlog=int_env("YD_PROXY_BACKLOG", 256))
         total_rps = sum(getattr(getattr(c, "limiter", None), "configured_rps", 0.0) for c in clients)
         logging.info(

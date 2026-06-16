@@ -13,9 +13,11 @@ import asyncio
 import logging
 import os
 import random
+import re
 import socket
 import struct
 import time
+import xml.etree.ElementTree as ET
 from collections import deque
 from dataclasses import dataclass
 from typing import Callable, Deque, Dict, List, Optional, Tuple
@@ -102,18 +104,36 @@ class StreamReassembler:
         self._cleanup_stream(sid)
 
     def prune_stale(self, max_age_s: Optional[float] = None) -> int:
-        """Drop pending EOF/CLOSE controls that waited too long for missing DATA.
+        """Drop stale pending controls without emitting them.
 
-        This prevents an old out-of-order tail from pinning memory after a peer
-        restart or after the local socket has already disappeared.
+        Kept for explicit external cleanup.  Normal ``process()`` uses
+        ``_release_stale_controls`` so a missing DATA tail does not keep the TCP
+        stream open forever.
         """
         if max_age_s is None:
-            max_age_s = float_env("YD_STREAM_REASSEMBLY_PENDING_TTL_S", 300.0)
+            max_age_s = float_env("YD_STREAM_REASSEMBLY_PENDING_TTL_S", 45.0)
         now = time.monotonic()
         stale = [sid for sid, (_typ, _payload, _end_seq, at) in self.pending_control.items() if now - at >= max_age_s]
         for sid in stale:
             self._cleanup_stream(sid)
         return len(stale)
+
+    def _release_stale_controls(self) -> List[Frame]:
+        """Emit EOF/CLOSE that waited too long for missing DATA.
+
+        If queued DATA was intentionally purged or a peer restarted, waiting
+        indefinitely for the exact end_seq is worse than closing the stream.
+        """
+        ttl = float_env("YD_STREAM_REASSEMBLY_PENDING_TTL_S", 45.0)
+        now = time.monotonic()
+        out: List[Frame] = []
+        for sid, (typ, payload, _end_seq, at) in list(self.pending_control.items()):
+            if now - at < ttl:
+                continue
+            logging.warning("%s releasing stale pending %s for sid=%s after %.1fs", self.name, FRAME_NAMES.get(typ, typ), sid, now - at)
+            out.append(Frame(sid, typ, payload, 0))
+            self._cleanup_stream(sid)
+        return out
 
     def _cleanup_stream(self, sid: int) -> None:
         buf = self.buffers.pop(sid, None)
@@ -166,43 +186,43 @@ class StreamReassembler:
         return out
 
     def process(self, frame: Frame) -> List[Frame]:
-        self.prune_stale()
+        out_prefix = self._release_stale_controls()
         if not stream_reassembly_enabled():
-            return [frame]
+            return out_prefix + [frame]
         sid = frame.stream_id
         if frame.typ == FT_DATA:
             seq, payload = unpack_stream_sequence_payload(frame.payload)
             if seq is None:
-                return [frame]
+                return out_prefix + [frame]
             exp = self.expected.get(sid, 0)
             if seq < exp:
                 self.total_duplicate_frames += 1
-                return []
+                return out_prefix
             if seq == exp:
                 self.expected[sid] = exp + 1
-                return [Frame(sid, FT_DATA, payload, frame.priority)] + self._drain_ready(sid)
+                return out_prefix + [Frame(sid, FT_DATA, payload, frame.priority)] + self._drain_ready(sid)
             self._store_gap(sid, seq, payload)
             if self._overflowed(sid):
                 self.total_overflows += 1
                 self.last_error = f"reassembly overflow sid={sid} buffered={self.total_buffered_bytes} stream={self.buffered_by_stream.get(sid, 0)}"
                 logging.warning("%s", self.last_error)
                 self._cleanup_stream(sid)
-                return [Frame(sid, FT_CLOSE, b"", 0)]
-            return []
+                return out_prefix + [Frame(sid, FT_CLOSE, b"", 0)]
+            return out_prefix
         if frame.typ in (FT_EOF, FT_CLOSE):
             seq, payload = unpack_stream_sequence_payload(frame.payload)
             if seq is None:
-                return [frame]
+                return out_prefix + [frame]
             exp = self.expected.get(sid, 0)
             if exp >= seq:
                 self._cleanup_stream(sid)
-                return [Frame(sid, frame.typ, payload, frame.priority)]
+                return out_prefix + [Frame(sid, frame.typ, payload, frame.priority)]
             self.pending_control[sid] = (frame.typ, payload, seq, time.monotonic())
             self.total_pending_controls += 1
-            return self._drain_ready(sid)
+            return out_prefix + self._drain_ready(sid)
         if frame.typ in (FT_ERROR,):
             self._cleanup_stream(sid)
-        return [frame]
+        return out_prefix + [frame]
 
     def snapshot(self) -> dict:
         return {
@@ -544,15 +564,21 @@ class WebDAVClient:
         current = ""
         for part in [p for p in path.strip("/").split("/") if p]:
             current += "/" + part
+            last_status = 0
+            last_text = ""
             for _ in range(12):
                 resp = await self.request("MKCOL", current)
                 text = await resp.text(errors="replace")
+                last_status = resp.status
+                last_text = text
                 if resp.status in (201, 405):
                     break
                 if resp.status in (409, 423):
                     await asyncio.sleep(0.4)
                     continue
                 raise WebDAVError(f"MKCOL {current} -> {resp.status}: {text[:300]}")
+            else:
+                raise WebDAVError(f"MKCOL {current} did not become ready after retries; last={last_status}: {last_text[:300]}")
 
     async def put_bytes(self, path: str, data: bytes) -> None:
         # One direct PUT per transport packet.  The writer retries the same seq/path
@@ -579,6 +605,35 @@ class WebDAVClient:
         if resp.status in (200, 202, 204, 404):
             return
         raise WebDAVError(f"DELETE {path} -> {resp.status}: {text[:300]}")
+
+    async def list_pack_sequences(self, path: str) -> List[int]:
+        """List numeric ``*.pack`` sequence files in a pack-lane directory.
+
+        This is intentionally used only for startup/stall recovery.  The hot
+        path still uses direct deterministic GET/PUT of the expected filename.
+        """
+        body = b'''<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>'''
+        resp = await self.request("PROPFIND", path.rstrip("/"), data=body, headers={"Depth": "1", "Content-Type": "application/xml"})
+        text = await resp.text(errors="replace")
+        if resp.status == 404:
+            return []
+        if resp.status not in (207, 200):
+            raise WebDAVError(f"PROPFIND {path} -> {resp.status}: {text[:300]}")
+        seqs: List[int] = []
+        try:
+            root = ET.fromstring(text.encode("utf-8", "replace"))
+            for elem in root.iter():
+                if elem.tag.endswith("href") and elem.text:
+                    name = elem.text.rstrip("/").rsplit("/", 1)[-1]
+                    m = re.fullmatch(r"(\d{12})\.pack", name)
+                    if m:
+                        seqs.append(int(m.group(1)))
+        except ET.ParseError:
+            # Fallback for non-standard DAV responses.
+            for m in re.finditer(r"(\d{12})\.pack", text):
+                seqs.append(int(m.group(1)))
+        return sorted(set(seqs))
 
 
 
@@ -747,6 +802,33 @@ class RestDiskClient:
             return
         raise WebDAVError(f"REST delete {disk_path} -> {resp.status}: {text[:300]}")
 
+    async def list_pack_sequences(self, path: str) -> List[int]:
+        """List numeric ``*.pack`` files in a REST-backed pack-lane directory."""
+        disk_path = self.disk_path(path)
+        seqs: List[int] = []
+        offset = 0
+        limit = max(1, min(1000, int_env("YD_REST_LIST_LIMIT", 1000)))
+        while True:
+            resp = await self._request("GET", "/resources", params={"path": disk_path, "limit": str(limit), "offset": str(offset)})
+            text = await resp.text(errors="replace")
+            if resp.status == 404:
+                return []
+            if resp.status != 200:
+                raise WebDAVError(f"REST list {disk_path} -> {resp.status}: {text[:300]}")
+            obj = await resp.json()
+            embedded = obj.get("_embedded") or {}
+            items = embedded.get("items") or []
+            for it in items:
+                name = str(it.get("name") or "")
+                m = re.fullmatch(r"(\d{12})\.pack", name)
+                if m:
+                    seqs.append(int(m.group(1)))
+            total = int(embedded.get("total") or len(items) or 0)
+            offset += len(items)
+            if not items or offset >= total:
+                break
+        return sorted(set(seqs))
+
     def snapshot(self) -> dict:
         out = self.limiter.snapshot()
         out["backend"] = "rest"
@@ -851,6 +933,8 @@ async def _autotune_readback_with_retries(label: str, getter: Callable[[], objec
             if got == expected:
                 return got, max(0.001, time.monotonic() - started), True, errors
             errors.append("mismatch-or-empty" if got is not None else "missing")
+        except AutotuneProbeTimeout:
+            raise
         except Exception as exc:
             errors.append(repr(exc)[:300])
         if attempt + 1 < max(1, attempts):
@@ -1237,6 +1321,8 @@ def choose_data_write_backend(requested: str, *, rest_available: bool, role: str
     """
     raw = (os.getenv("YD_FORCE_DATA_BACKEND") or requested or "auto").strip().lower()
     if raw in {"webdav", "rest", "extra-rest"}:
+        if raw in {"rest", "extra-rest"} and not rest_available:
+            raise SystemExit(f"DATA write backend {raw!r} was requested, but REST client is unavailable. Set YD_REST_TOKEN/YANDEX_DISK_TOKEN or use webdav/auto.")
         AUTOTUNE_RESULT.update({"data_write_backend": raw, "data_write_reason": "explicit"})
         return raw
     if raw not in {"auto", ""}:
@@ -1303,6 +1389,8 @@ def choose_data_read_backend(requested: str, *, rest_available: bool, role: str 
     """
     raw = (os.getenv("YD_FORCE_DATA_BACKEND") or requested or "auto").strip().lower()
     if raw in {"webdav", "rest", "extra-rest"}:
+        if raw in {"rest", "extra-rest"} and not rest_available:
+            raise SystemExit(f"DATA read backend {raw!r} was requested, but REST client is unavailable. Set YD_REST_TOKEN/YANDEX_DISK_TOKEN or use webdav/auto.")
         AUTOTUNE_RESULT.update({"data_read_backend": raw, "data_read_reason": "explicit"})
         return raw
     if raw not in {"auto", ""}:
@@ -1405,13 +1493,13 @@ def apply_autotune_lane_policy_v74(data_write_backend: str, data_read_backend: s
     extra_pack = int(caps["extra_effective_pack_bytes"])
 
     if wb == "rest":
-        os.environ["YD_DATA_MAX_PACK_BYTES"] = str(extra_pack)
-        os.environ["YD_DATA_BULK_FRAME_MAX_BYTES"] = str(extra_pack)
-        os.environ["YD_DATA_BULK_READ_TARGET_BYTES"] = str(max(64 * 1024, min(extra_pack, int(extra_pack * float_env("YD_DATA_BULK_READ_FRACTION", 0.75)))))
+        _set_env_default("YD_DATA_MAX_PACK_BYTES", extra_pack)
+        _set_env_default("YD_DATA_BULK_FRAME_MAX_BYTES", extra_pack)
+        _set_env_default("YD_DATA_BULK_READ_TARGET_BYTES", max(64 * 1024, min(extra_pack, int(extra_pack * float_env("YD_DATA_BULK_READ_FRACTION", 0.75)))))
     elif wb == "extra-rest":
-        os.environ["YD_EXTRA_MAX_PACK_BYTES"] = str(extra_pack)
-        os.environ["YD_EXTRA_BULK_FRAME_MAX_BYTES"] = str(extra_pack)
-        os.environ["YD_EXTRA_BULK_READ_TARGET_BYTES"] = str(max(64 * 1024, min(extra_pack, int(extra_pack * float_env("YD_EXTRA_BULK_READ_FRACTION", 0.75)))))
+        _set_env_default("YD_EXTRA_MAX_PACK_BYTES", extra_pack)
+        _set_env_default("YD_EXTRA_BULK_FRAME_MAX_BYTES", extra_pack)
+        _set_env_default("YD_EXTRA_BULK_READ_TARGET_BYTES", max(64 * 1024, min(extra_pack, int(extra_pack * float_env("YD_EXTRA_BULK_READ_FRACTION", 0.75)))))
 
     AUTOTUNE_RESULT.update({
         "data_write_backend": wb,
@@ -1510,14 +1598,16 @@ def apply_autotune_lane_policy(data_write_backend: str, *, role: str = "") -> No
             role, put_mib_s, configured, chosen,
         )
         AUTOTUNE_RESULT.update({
-            "data_write_backend": "webdav",
+            "data_write_backend": backend,
+            "normal_data_write_backend": "webdav",
             "safety_clamped": True,
             "configured_pack_bytes_before_clamp": configured,
             "applied_data_pack_bytes": chosen,
         })
     else:
         AUTOTUNE_RESULT.update({
-            "data_write_backend": "webdav",
+            "data_write_backend": backend,
+            "normal_data_write_backend": "webdav",
             "safety_clamped": False,
             "applied_data_pack_bytes": configured,
         })
@@ -1653,6 +1743,33 @@ class PackWriter:
 
     def start(self) -> None:
         self.task = asyncio.create_task(self._loop(), name=f"pack-writer:{self.name}")
+
+    async def _startup_sync_seq_with_remote(self) -> None:
+        """Move writer seq past already existing remote packs.
+
+        This is a recovery-only directory listing.  Without it, a restarted
+        writer can overwrite an unread pack or reuse a seq that the peer already
+        skipped after cleanup, which is enough to make new CONNECTs hang forever.
+        """
+        if not bool_env("YD_WRITER_STARTUP_LIST_RESYNC", True):
+            return
+        lister = getattr(self.dav, "list_pack_sequences", None)
+        if lister is None:
+            return
+        try:
+            seqs = await lister(self.packs_dir)
+        except Exception as exc:
+            self.last_error = f"writer startup list failed: {exc!r}"[:500]
+            logging.warning("%s writer startup list failed for %s: %r", self.name, self.packs_dir, exc)
+            return
+        if not seqs:
+            return
+        remote_next = max(seqs) + 1
+        if remote_next > self.seq:
+            old = self.seq
+            self.seq = remote_next
+            _save_seq_state(self.name, self.packs_dir, "writer", self.seq)
+            logging.warning("%s writer seq advanced by remote pack scan: %s -> %s", self.name, old, self.seq)
 
     def _explicit_priority(self, priority: Optional[int]) -> Optional[int]:
         if priority is None:
@@ -1940,11 +2057,18 @@ class PackWriter:
             # DATA, not merely small bootstrap bytes.
             if any(purgeable(frame) for frame in self.inflight_frames):
                 inflight_hit = True
-                self.inflight_rebuild_requested = True
-                task = self.inflight_put_task
-                if task is not None and not task.done():
-                    task.cancel()
-                    self.total_inflight_put_cancels += 1
+                # Cancelling an HTTP/WebDAV PUT is not transactional: the server may
+                # still publish the old object.  Keep the default conservative and
+                # only abort/rebuild when explicitly requested for old latency-
+                # saving behaviour.
+                if bool_env("YD_CANCEL_INFLIGHT_PUT_ON_CLOSE", False):
+                    self.inflight_rebuild_requested = True
+                    task = self.inflight_put_task
+                    if task is not None and not task.done():
+                        task.cancel()
+                        self.total_inflight_put_cancels += 1
+                else:
+                    self.inflight_rebuild_requested = False
 
             for d in (self.data_count, self.stream_total_bytes, self.stream_first_at, self.stream_last_at, self.stream_recent_start, self.stream_recent_bytes, self.inferred_bulk):
                 d.pop(sid, None)
@@ -2138,6 +2262,17 @@ class PackWriter:
 
         original_size = len(frame.payload)
         if stream_reassembly_enabled() and is_stream_sequence_payload(frame.payload) and original_size > room:
+            # Sequenced DATA is indivisible.  If runtime policy lowered max_pack_bytes
+            # after this frame had already been queued/wrapped, allow a single
+            # oversized pack rather than deadlocking the lane forever.  If the
+            # current pack already contains other frames, skip it so the frame can
+            # become the first item in the next pack.
+            empty_room = max(1, self.max_pack_bytes - len(MAGIC) - _HDR.size)
+            if bool_env("YD_ALLOW_OVERSIZE_SEQUENCED_FRAME", True) and room >= empty_room:
+                self.queues[prio_queue].popleft()
+                self.queue_items -= 1
+                self._move_prio_account_locked(frame.priority, desired_prio, original_size)
+                return Frame(frame.stream_id, FT_DATA, frame.payload, desired_prio)
             return None
         emit_size = min(original_size, room)
         if emit_size <= 0:
@@ -2224,6 +2359,7 @@ class PackWriter:
             self.inflight_put_frames = 0
 
     async def _loop(self) -> None:
+        await self._startup_sync_seq_with_remote()
         while not self.closed:
             first = await self._get_first()
             frames = [first]
@@ -2373,6 +2509,8 @@ class PackReader:
         self.total_deleted_packs = 0
         self.total_delete_errors = 0
         self.last_delete_error = ""
+        self._resync_scan_offset = 1
+        self._startup_list_resync_done = False
 
     def boost(self, duration: Optional[float] = None) -> None:
         # A local event (new outbound data, OPEN, received pack) makes the next
@@ -2422,24 +2560,66 @@ class PackReader:
                     return
                 await asyncio.sleep(min(2.0, 0.2 * (attempt + 1)))
 
-    async def _try_resync_missing_prefix(self) -> bool:
-        """Best-effort restart recovery for readers without local seq state.
+    async def _try_resync_missing_prefix(self, *, startup: bool = False) -> bool:
+        """Best-effort restart/stall recovery using a directory listing first.
 
-        If a process restarts after consumed packs were deleted, seq=0 may be a
-        permanent hole while the opposite writer continues at a higher number.
-        After several misses, probe a small forward window and jump to the first
-        existing pack.  This is deliberately conservative and disabled when the
-        miss streak is short, so normal delayed PUTs are not skipped.
+        Deterministic GET of ``<seq>.pack`` is the hot path, but it is a bad
+        recovery primitive: after a restart the expected seq can point at a
+        pack that was already consumed and deleted.  Scanning the lane directory
+        lets the reader jump to the first still-existing pack >= current seq in
+        one operation instead of probing millions of holes.
         """
         if not bool_env("YD_READER_RESYNC_MISSING_PREFIX", True):
             return False
-        threshold = max(1, int_env("YD_READER_RESYNC_AFTER_MISSES", 20))
+        threshold = 0 if startup else max(1, int_env("YD_READER_RESYNC_AFTER_MISSES", 8))
         if self.empty_misses < threshold:
             return False
-        window = max(0, int_env("YD_READER_RESYNC_SCAN_WINDOW", 256))
+
+        lister = getattr(self.dav, "list_pack_sequences", None)
+        if lister is not None and bool_env("YD_READER_LIST_RESYNC", True):
+            try:
+                seqs = await lister(self.packs_dir)
+                listed_ok = True
+            except Exception as exc:
+                listed_ok = False
+                self.last_error = f"reader list resync failed: {exc!r}"[:500]
+                logging.debug("%s reader list resync failed for %s: %r", self.name, self.packs_dir, exc)
+                seqs = []
+            if listed_ok:
+                if seqs:
+                    ahead = [x for x in seqs if x >= self.seq]
+                    if ahead:
+                        candidate = min(ahead)
+                        if candidate == self.seq:
+                            return False
+                        logging.warning("%s reader resync by lane listing: skipping missing pack prefix %s..%s, next existing=%s", self.name, self.seq, candidate - 1, candidate)
+                        self.seq = candidate
+                        _save_seq_state(self.name, self.packs_dir, "reader", self.seq)
+                        self.empty_misses = 0
+                        self._resync_scan_offset = 1
+                        self.boost()
+                        return True
+                    # If local state is ahead of every visible pack, normally keep it:
+                    # going backwards would replay stale packs after a duplicate role.
+                    if bool_env("YD_READER_ALLOW_BACKWARD_LIST_RESYNC", False):
+                        candidate = min(seqs)
+                        logging.warning("%s reader backward resync by listing: %s -> %s", self.name, self.seq, candidate)
+                        self.seq = candidate
+                        _save_seq_state(self.name, self.packs_dir, "reader", self.seq)
+                        self.empty_misses = 0
+                        self._resync_scan_offset = 1
+                        self.boost()
+                        return True
+                return False
+
+        # Fallback for backends without listing support.
+        window = max(0, int_env("YD_READER_RESYNC_SCAN_WINDOW", 512))
         if window <= 0:
             return False
-        for off in range(1, window + 1):
+        max_gap = max(window, int_env("YD_READER_RESYNC_MAX_GAP", 1024 * 1024))
+        start_off = max(1, self._resync_scan_offset)
+        end_off = min(max_gap, start_off + window - 1)
+        for off in range(start_off, end_off + 1):
             candidate = self.seq + off
             path = f"{self.packs_dir}/{candidate:012d}.pack"
             try:
@@ -2452,12 +2632,14 @@ class PackReader:
                 decode_pack(data)
             except ValueError:
                 continue
-            logging.warning("%s reader resync: skipping missing pack prefix %s..%s, next existing=%s", self.name, self.seq, candidate - 1, candidate)
+            logging.warning("%s reader resync by GET scan: skipping missing pack prefix %s..%s, next existing=%s", self.name, self.seq, candidate - 1, candidate)
             self.seq = candidate
             _save_seq_state(self.name, self.packs_dir, "reader", self.seq)
             self.empty_misses = 0
+            self._resync_scan_offset = 1
             self.boost()
             return True
+        self._resync_scan_offset = 1 if end_off >= max_gap else end_off + 1
         return False
 
     def _current_delay(self) -> float:
@@ -2469,50 +2651,64 @@ class PackReader:
         factor = float_env("YD_EMPTY_POLL_BACKOFF", 1.45) ** min(self.empty_misses, 12)
         return min(self.max_poll, max(self.hot_poll, base * factor))
 
+    async def try_next_frames_once(self) -> Optional[List[Frame]]:
+        """Try to read exactly the currently expected pack once, without sleeping.
+
+        This is used by LaneReader.  The old concurrent LaneReader cancelled
+        lower-priority PackReader.next_frames() tasks; cancellation is unsafe here
+        because a task may already have advanced/deleted a pack but not yet
+        returned its frames.  This one-shot method makes lane arbitration
+        side-effect-safe: if it consumes a pack, it returns the frames in the
+        same await.
+        """
+        if not self._startup_list_resync_done:
+            self._startup_list_resync_done = True
+            if bool_env("YD_READER_STARTUP_LIST_RESYNC", True):
+                await self._try_resync_missing_prefix(startup=True)
+
+        path = f"{self.packs_dir}/{self.seq:012d}.pack"
+        try:
+            data = await self.dav.try_get_bytes(path)
+        except WebDAVError as exc:
+            self.last_error = repr(exc)[:500]
+            logging.warning("pack GET retry %s after %r", path, exc)
+            self.empty_misses += 1
+            return None
+
+        if data is not None:
+            try:
+                frames = decode_pack(data)
+            except ValueError as exc:
+                # Direct PUT normally appears atomically, but retrying same seq is safer.
+                self.last_error = f"decode {exc}"
+                logging.warning("pack %s not decodable yet (%s); retrying same seq", path, exc)
+                self.empty_misses += 1
+                return None
+            self.seq += 1
+            _save_seq_state(self.name, self.packs_dir, "reader", self.seq)
+            self.total_packs += 1
+            self.total_frames += len(frames)
+            self.total_bytes += len(data)
+            self.last_error = ""
+            self.last_get_at = time.time()
+            self._resync_scan_offset = 1
+            self.boost()
+            logging.debug("GET %s frames=%d bytes=%d", path, len(frames), len(data))
+            if bool_env("YD_CLEANUP_PACK_AFTER_READ", True):
+                asyncio.create_task(self._cleanup_pack_after_read(path), name=f"cleanup-pack:{self.name}:{self.seq-1}")
+            return frames
+
+        if await self._try_resync_missing_prefix():
+            return None
+        self.empty_misses += 1
+        return None
+
     async def next_frames(self, active: Callable[[], bool] = lambda: True) -> List[Frame]:
         while active():
-            path = f"{self.packs_dir}/{self.seq:012d}.pack"
-            try:
-                data = await self.dav.try_get_bytes(path)
-            except WebDAVError as exc:
-                self.last_error = repr(exc)[:500]
-                logging.warning("pack GET retry %s after %r", path, exc)
-                await self._sleep(min(self.max_poll, max(self.hot_poll, 0.5)))
-                continue
-
-            if data is not None:
-                try:
-                    frames = decode_pack(data)
-                except ValueError as exc:
-                    # Direct PUT normally appears atomically, but retrying same seq is safer.
-                    self.last_error = f"decode {exc}"
-                    logging.warning("pack %s not decodable yet (%s); retrying same seq", path, exc)
-                    await self._sleep(0.15)
-                    continue
-                self.seq += 1
-                _save_seq_state(self.name, self.packs_dir, "reader", self.seq)
-                self.total_packs += 1
-                self.total_frames += len(frames)
-                self.total_bytes += len(data)
-                self.last_error = ""
-                self.last_get_at = time.time()
-                self.boost()
-                logging.debug("GET %s frames=%d bytes=%d", path, len(frames), len(data))
-                if bool_env("YD_CLEANUP_PACK_AFTER_READ", True):
-                    asyncio.create_task(self._cleanup_pack_after_read(path), name=f"cleanup-pack:{self.name}:{self.seq-1}")
+            frames = await self.try_next_frames_once()
+            if frames:
                 return frames
-
-            # Missing expected pack: back off deterministically.  v52 used
-            # an uninitialised local variable `delay` here and crashed on an
-            # empty fresh run before the first local_to_relay pack appeared.
-            # Compute delay from current hot/idle state instead; increment the
-            # miss counter after computing it so the first miss after boost
-            # remains fast.
-            if await self._try_resync_missing_prefix():
-                continue
-            delay = self._current_delay()
-            self.empty_misses += 1
-            await self._sleep(delay)
+            await self._sleep(self._current_delay())
         return []
 
     def snapshot(self) -> dict:
@@ -2561,6 +2757,15 @@ class LaneWriter:
         self.extra_dav = extra_dav
         self.extra_enabled = extra_dav is not None and bool_env("YD_EXTRA_LARGE_REST_LANE", True)
         self.stream_tx_seq: Dict[int, int] = {}
+        # Lane-level bulk inference decides whether a stream should be routed to
+        # the optional REST extra lane before PackWriter sees/reclassifies it.
+        self.lane_stream_bytes: Dict[int, int] = {}
+        self.lane_stream_frames: Dict[int, int] = {}
+        self.lane_stream_first_at: Dict[int, float] = {}
+        self.lane_stream_recent_at: Dict[int, float] = {}
+        self.lane_stream_recent_bytes: Dict[int, int] = {}
+        self.lane_stream_extra: Dict[int, bool] = {}
+        self.total_lane_extra_routed = 0
         self.total_seq_wrapped_data = 0
         self.total_seq_wrapped_controls = 0
         self.urgent = PackWriter(
@@ -2634,41 +2839,96 @@ class LaneWriter:
             return priority is not None and int(priority) <= 1
         return False
 
-    def _route_to_extra(self, typ: int, priority: Optional[int], payload: bytes) -> bool:
+    def _note_lane_data(self, sid: int, size: int, *, routed_extra: bool = False) -> None:
+        now = time.monotonic()
+        self.lane_stream_first_at.setdefault(sid, now)
+        self.lane_stream_bytes[sid] = self.lane_stream_bytes.get(sid, 0) + max(0, size)
+        self.lane_stream_frames[sid] = self.lane_stream_frames.get(sid, 0) + 1
+        window = max(0.25, float_env("YD_BULK_INFER_RECENT_WINDOW", 3.0))
+        last = self.lane_stream_recent_at.get(sid, 0.0)
+        if not last or now - last > window:
+            self.lane_stream_recent_at[sid] = now
+            self.lane_stream_recent_bytes[sid] = max(0, size)
+        else:
+            self.lane_stream_recent_bytes[sid] = self.lane_stream_recent_bytes.get(sid, 0) + max(0, size)
+        if routed_extra:
+            self.lane_stream_extra[sid] = True
+            self.total_lane_extra_routed += 1
+
+    def _lane_infers_extra(self, sid: int, size: int) -> bool:
+        if self.lane_stream_extra.get(sid):
+            return True
+        threshold = int_env("YD_EXTRA_LARGE_FRAME_BYTES", int_env("YD_BULK_INFER_FRAME_BYTES", 96 * 1024))
+        projected = self.lane_stream_bytes.get(sid, 0) + max(0, size)
+        frames = self.lane_stream_frames.get(sid, 0) + (1 if size > 0 else 0)
+        recent = self.lane_stream_recent_bytes.get(sid, 0) + max(0, size)
+        if size >= threshold:
+            return True
+        if projected >= int_env("YD_EXTRA_STREAM_TOTAL_BYTES", int_env("YD_BULK_INFER_TOTAL_BYTES", 256 * 1024)):
+            return True
+        if recent >= int_env("YD_EXTRA_STREAM_RECENT_BYTES", int_env("YD_BULK_INFER_RECENT_BYTES", 192 * 1024)):
+            return True
+        if frames >= int_env("YD_EXTRA_STREAM_FRAMES", int_env("YD_BULK_INFER_FRAMES", 4)):
+            avg = projected / max(1, frames)
+            return avg >= int_env("YD_EXTRA_STREAM_AVG_FRAME_BYTES", int_env("YD_BULK_INFER_AVG_FRAME_BYTES", 24 * 1024))
+        return False
+
+    def _route_to_extra(self, typ: int, sid: int, priority: Optional[int], payload: bytes) -> bool:
         if self.extra is None or typ != FT_DATA:
             return False
         p = 2 if priority is None else int(priority)
-        threshold = int_env("YD_EXTRA_LARGE_FRAME_BYTES", int_env("YD_BULK_INFER_FRAME_BYTES", 96 * 1024))
-        return p >= 3 and len(payload or b"") >= threshold
+        if p <= 1:
+            return False
+        # Explicit bulk priority wins even when individual socket reads are
+        # small.  Otherwise infer from accumulated stream behaviour here, before
+        # PackWriter can reclassify inside the already-chosen lane.
+        if p >= 3:
+            return True
+        return self._lane_infers_extra(sid, len(payload or b""))
 
     async def send(self, typ: int, sid: int, payload: bytes = b"", *, priority: Optional[int] = None) -> None:
         payload = payload or b""
+        routed_extra = False
         if self._route_to_urgent(typ, priority, payload):
             writer = self.urgent
-        elif self._route_to_extra(typ, priority, payload):
+        elif self._route_to_extra(typ, sid, priority, payload):
             writer = self.extra
+            routed_extra = True
         else:
             writer = self.data
         await writer.send(typ, sid, payload, priority=priority)
+        if typ == FT_DATA and payload:
+            self._note_lane_data(sid, len(payload), routed_extra=routed_extra)
         if typ in (FT_EOF, FT_CLOSE, FT_ERROR):
             self.stream_tx_seq.pop(sid, None)
+            self.lane_stream_bytes.pop(sid, None)
+            self.lane_stream_frames.pop(sid, None)
+            self.lane_stream_first_at.pop(sid, None)
+            self.lane_stream_recent_at.pop(sid, None)
+            self.lane_stream_recent_bytes.pop(sid, None)
+            self.lane_stream_extra.pop(sid, None)
 
     async def wait_can_accept(self, sid: int, *, priority: int = 2, incoming_bytes: int = 0) -> None:
         if int(priority) <= 1:
             writer = self.urgent
-        elif self.extra is not None and int(priority) >= 3 and incoming_bytes >= int_env("YD_EXTRA_LARGE_FRAME_BYTES", int_env("YD_BULK_INFER_FRAME_BYTES", 96 * 1024)):
+        elif self.extra is not None and (int(priority) >= 3 or self._lane_infers_extra(sid, incoming_bytes)):
             writer = self.extra
         else:
             writer = self.data
         await writer.wait_can_accept(sid, priority=priority, incoming_bytes=incoming_bytes)
 
-    async def cancel_stream(self, sid: int) -> int:
+    async def cancel_stream(self, sid: int, *, forget_sequence: bool = True) -> int:
         removed = await self.data.cancel_stream(sid)
         if self.extra is not None:
             removed += await self.extra.cancel_stream(sid)
         if bool_env("YD_PURGE_URGENT_LANE_ON_CLOSE", False):
             removed += await self.urgent.cancel_stream(sid)
+        if forget_sequence:
+            self.stream_tx_seq.pop(sid, None)
         return removed
+
+    def forget_stream_sequence(self, sid: int) -> None:
+        self.stream_tx_seq.pop(sid, None)
 
     def boost(self) -> None:
         return None
@@ -2716,6 +2976,8 @@ class LaneWriter:
             "tracked_stream_tx_seq": len(self.stream_tx_seq),
             "total_seq_wrapped_data": self.total_seq_wrapped_data,
             "total_seq_wrapped_controls": self.total_seq_wrapped_controls,
+            "lane_extra_streams": len(self.lane_stream_extra),
+            "total_lane_extra_routed": self.total_lane_extra_routed,
         }
 
 
@@ -2769,6 +3031,7 @@ class LaneReader:
                 max_poll=max_poll,
                 name=f"{name}:extra",
             )
+        self._prefetched: Dict[str, List[Frame]] = {}
 
     def boost(self, duration: Optional[float] = None) -> None:
         self.urgent.boost(duration)
@@ -2779,42 +3042,85 @@ class LaneReader:
     async def _read_one(self, reader: PackReader, active: Callable[[], bool]) -> List[Frame]:
         return await reader.next_frames(active=active)
 
+    async def _sleep_any_lane(self, readers: list[PackReader], delay: float) -> None:
+        tasks = [asyncio.create_task(r.wake.wait(), name=f"lane-wake:{self.name}:{r.name}") for r in readers]
+        try:
+            done, pending = await asyncio.wait(tasks, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+            if done:
+                for r in readers:
+                    if r.wake.is_set():
+                        r.wake.clear()
+                        r.empty_misses = 0
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def next_frames(self, active: Callable[[], bool] = lambda: True) -> List[Frame]:
+        lane_pairs = [("urgent", self.urgent), ("data", self.data)]
+        if self.extra is not None:
+            lane_pairs.append(("extra", self.extra))
+
+        if bool_env("YD_LANE_READER_CONCURRENT", False):
+            # Legacy mode kept as an escape hatch.  Default is the safe sequential
+            # reader below because PackReader consumption has side effects
+            # (seq advance + optional delete), and cancelling a lower-priority
+            # read task can lose a pack.
+            return await self._next_frames_concurrent_legacy(active, lane_pairs)
+
+        readers = [r for _lane, r in lane_pairs]
         while active():
+            for _lane, reader in lane_pairs:
+                frames = await reader.try_next_frames_once()
+                if frames:
+                    self.boost()
+                    return frames
+            delay = min(reader._current_delay() for reader in readers)
+            await self._sleep_any_lane(readers, delay)
+        return []
+
+    async def _next_frames_concurrent_legacy(self, active: Callable[[], bool], lane_pairs: list[tuple[str, PackReader]]) -> List[Frame]:
+        lane_order = [lane for lane, _reader in lane_pairs]
+        readers = dict(lane_pairs)
+        while active():
+            for lane in lane_order:
+                frames = self._prefetched.pop(lane, None)
+                if frames:
+                    self.boost()
+                    return frames
             tasks: Dict[str, asyncio.Task] = {
-                "urgent": asyncio.create_task(self.urgent.next_frames(active=active), name=f"lane-read:{self.name}:urgent"),
-                "data": asyncio.create_task(self.data.next_frames(active=active), name=f"lane-read:{self.name}:data"),
+                lane: asyncio.create_task(reader.next_frames(active=active), name=f"lane-read:{self.name}:{lane}")
+                for lane, reader in readers.items()
             }
-            if self.extra is not None:
-                tasks["extra"] = asyncio.create_task(self.extra.next_frames(active=active), name=f"lane-read:{self.name}:extra")
-            done, pending = await asyncio.wait(set(tasks.values()), return_when=asyncio.FIRST_COMPLETED)
-            if tasks["urgent"] in done:
-                chosen = tasks["urgent"]
-            else:
-                if not tasks["urgent"].done():
+            try:
+                await asyncio.wait(set(tasks.values()), return_when=asyncio.FIRST_COMPLETED)
+                if "urgent" in tasks and not tasks["urgent"].done():
                     try:
                         await asyncio.wait_for(asyncio.shield(tasks["urgent"]), timeout=float_env("YD_URGENT_LANE_GRACE_MS", 2.0) / 1000.0)
                     except asyncio.TimeoutError:
                         pass
-                if tasks["urgent"].done():
-                    chosen = tasks["urgent"]
-                elif tasks["data"] in done:
-                    chosen = tasks["data"]
-                else:
-                    chosen = next(iter(done))
-            for task in set(tasks.values()) - {chosen}:
-                task.cancel()
-            try:
-                frames = await chosen
-            except asyncio.CancelledError:
-                frames = []
-            except Exception:
+                completed: Dict[str, List[Frame]] = {}
+                for lane, task in tasks.items():
+                    if not task.done():
+                        continue
+                    try:
+                        completed[lane] = await task
+                    except asyncio.CancelledError:
+                        completed[lane] = []
+                chosen_lane = next((lane for lane in lane_order if completed.get(lane)), None)
+                for lane, frames in completed.items():
+                    if frames and lane != chosen_lane:
+                        self._prefetched.setdefault(lane, []).extend(frames)
+                if chosen_lane is not None:
+                    self.boost()
+                    return completed[chosen_lane]
+            finally:
+                pending = [task for task in tasks.values() if not task.done()]
                 for task in pending:
                     task.cancel()
-                raise
-            if frames:
-                self.boost()
-                return frames
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
         return []
 
     def snapshot(self) -> dict:

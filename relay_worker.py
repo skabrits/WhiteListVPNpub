@@ -361,6 +361,8 @@ class RelayStream:
         try:
             self.opened_at = self.opened_at or time.monotonic()
             self.last_activity = self.last_activity or self.opened_at
+            if self.closed:
+                return
             self.state = "connecting"
             logging.info("sid=%s connect %s:%s [%s]", self.sid, self.host, self.port, self.stream_class)
             reader, writer = await open_upstream_connection(self.host, self.port)
@@ -392,7 +394,6 @@ class RelayStream:
                 self.close_reason = self.close_reason or "upstream-timeout"
             if isinstance(exc, socket.gaierror):
                 self.close_reason = self.close_reason or "upstream-dns-failed"
-                cache_key = f"{self.host.lower().rstrip('.')}: {self.port}"
                 cache_key = f"{self.host.lower().rstrip('.')}:{self.port}"
                 self.relay.negative_dns_cache[cache_key] = time.monotonic() + float_env("YD_DNS_NEGATIVE_CACHE_S", 300.0)
             suppressed = is_suppressed_upstream_error(self.host, exc)
@@ -543,19 +544,27 @@ class RelayStream:
             self.touch()
             self.relay.from_local.boost()
 
-    async def put_data(self, data: bytes) -> None:
+    async def put_data(self, data: bytes) -> bool:
         if self.closed:
-            return
+            return False
         try:
             self.queue.put_nowait(data)
         except asyncio.QueueFull:
             self.state = "backpressure"
+            if bool_env("YD_CLOSE_STREAM_ON_QUEUE_FULL", True):
+                await self.close(send_close=False, reason="client-upload-queue-full")
+                return False
             await self.queue.put(data)
         self.touch()
+        return True
 
     async def eof(self) -> None:
         if not self.closed:
-            await self.queue.put(None)
+            try:
+                self.queue.put_nowait(None)
+            except asyncio.QueueFull:
+                await self.close(send_close=False, reason="client-eof-queue-full")
+                return
             self.touch()
 
     async def close(self, *, send_close: bool, reason: str = "finished") -> None:
@@ -588,7 +597,12 @@ class RelayStream:
         self.relay.closed_recent = self.relay.closed_recent[-120:]
         # Do not let stale video DATA for a dead stream occupy WebDAV packs.
         self.relay.reassembler.prune_stream(self.sid)
-        removed = await self.relay.to_local.cancel_stream(self.sid)
+        # Preserve stream sequence until an outgoing CLOSE has been wrapped.
+        # Otherwise the CLOSE advertises end_seq=0 and can outrun queued DATA.
+        try:
+            removed = await self.relay.to_local.cancel_stream(self.sid, forget_sequence=not send_close)
+        except TypeError:
+            removed = await self.relay.to_local.cancel_stream(self.sid)
         if removed:
             logging.debug("sid=%s dropped %d stale outgoing frames before close", self.sid, removed)
         if send_close:
@@ -633,15 +647,32 @@ class Relay:
         self._last_delivery_sample_bytes = 0
         self._last_delivery_sample_at = 0.0
         self._last_backlog_log_at = 0.0
+        self._local_status_identity: Optional[tuple[int, float]] = None
+        self.early_stream_at: Dict[int, float] = {}
 
     def _update_local_delivery_status(self, status: dict) -> None:
         try:
             summary = status.get("summary") or {}
             delivered = int(summary.get("bytes_from_relay") or 0)
             ts = float(status.get("updated_at") or time.time())
+            identity = (int(status.get("pid") or 0), float(status.get("started_at") or 0.0))
         except Exception:
             return
-        self.local_delivered_to_client = max(self.local_delivered_to_client, delivered)
+        if identity != self._local_status_identity:
+            # local_proxy counters reset after restart; do not compare the new
+            # bytes_from_relay value with the previous process' cumulative value.
+            self._local_status_identity = identity
+            self.local_delivered_to_client = delivered
+            self.local_delivery_ewma_bps = 0.0
+            self._last_delivery_sample_bytes = delivered
+            self._last_delivery_sample_at = ts
+            self.local_delivery_status_at = ts
+            return
+        if delivered < self._last_delivery_sample_bytes:
+            self.local_delivered_to_client = delivered
+            self.local_delivery_ewma_bps = 0.0
+        else:
+            self.local_delivered_to_client = max(self.local_delivered_to_client, delivered)
         self.local_delivery_status_at = max(self.local_delivery_status_at, ts)
         if self._last_delivery_sample_at > 0 and ts > self._last_delivery_sample_at and delivered >= self._last_delivery_sample_bytes:
             dt = max(0.001, ts - self._last_delivery_sample_at)
@@ -683,18 +714,40 @@ class Relay:
                 logging.info("sid=%s throttling upstream read: downstream backlog=%s limit=%s delivered_ewma=%.1f KiB/s", sid, backlog, limit, self.local_delivery_ewma_bps / 1024.0)
             await asyncio.sleep(max(0.01, float_env("YD_RELAY_DOWNSTREAM_BACKLOG_SLEEP_MS", 100.0) / 1000.0))
 
+    def _prune_early_frames(self) -> None:
+        ttl = max(1.0, float_env("YD_RELAY_EARLY_STREAM_TTL_S", 30.0))
+        now = time.monotonic()
+        stale = [sid for sid, at in self.early_stream_at.items() if now - at > ttl]
+        for sid in stale:
+            frames = self.early_stream_frames.pop(sid, [])
+            self.early_stream_bytes = max(0, self.early_stream_bytes - sum(len(f.payload or b"") for f in frames))
+            self.early_stream_at.pop(sid, None)
+
     def _remember_early_frame(self, frame: Frame) -> None:
+        self._prune_early_frames()
         max_bytes = int_env("YD_RELAY_EARLY_STREAM_BUFFER_BYTES", 8 * 1024 * 1024)
+        max_streams = max(1, int_env("YD_RELAY_EARLY_STREAM_MAX_STREAMS", 1024))
+        max_total_frames = max(1, int_env("YD_RELAY_EARLY_STREAM_MAX_FRAMES", 8192))
+        max_frames_per_stream = max(1, int_env("YD_RELAY_EARLY_STREAM_MAX_FRAMES_PER_STREAM", 64))
         n = len(frame.payload or b"")
-        if self.early_stream_bytes + n > max_bytes:
+        total_frames = sum(len(v) for v in self.early_stream_frames.values())
+        frames_for_sid = self.early_stream_frames.get(frame.stream_id, [])
+        if (
+            self.early_stream_bytes + n > max_bytes
+            or (frame.stream_id not in self.early_stream_frames and len(self.early_stream_frames) >= max_streams)
+            or total_frames >= max_total_frames
+            or len(frames_for_sid) >= max_frames_per_stream
+        ):
             logging.debug("early frame buffer full; dropping sid=%s typ=%s bytes=%s", frame.stream_id, frame.typ, n)
             return
         self.early_stream_frames.setdefault(frame.stream_id, []).append(frame)
+        self.early_stream_at[frame.stream_id] = time.monotonic()
         self.early_stream_bytes += n
         self.total_early_stream_frames += 1
 
     async def _replay_early_frames(self, st: RelayStream) -> None:
         frames = self.early_stream_frames.pop(st.sid, [])
+        self.early_stream_at.pop(st.sid, None)
         if not frames:
             return
         for frame in frames:
@@ -760,7 +813,6 @@ class Relay:
                             await self.to_local.send(FT_ERROR, frame.stream_id, b"duplicate stream id", priority=0)
                             self.frames_to_local += 1
                             continue
-                        cache_key = f"{host.lower().rstrip('.')}: {port}"
                         cache_key = f"{host.lower().rstrip('.')}:{port}"
                         cached_until = self.negative_dns_cache.get(cache_key, 0.0)
                         if cached_until > time.monotonic():
@@ -809,8 +861,12 @@ class Relay:
     async def _run_stream_with_slot(self, st: RelayStream) -> None:
         acquired = False
         try:
+            if st.closed:
+                return
             st.state = "slot-wait"
             await asyncio.wait_for(self.sem.acquire(), timeout=float_env("YD_STREAM_SLOT_TIMEOUT", 180.0))
+            if st.closed:
+                return
             acquired = True
             await st.run()
         except asyncio.TimeoutError:
@@ -835,6 +891,7 @@ class Relay:
             "pid": os.getpid(),
             "host": host_name(),
             "updated_at": time.time(),
+            "started_at": self.started_at,
             "uptime_s": now - self.started_mono,
             "run": self.run,
             "base": self.base,
@@ -1044,13 +1101,21 @@ async def amain() -> None:
         read_backend = choose_data_read_backend(read_backend_requested, rest_available=rest_read is not None, role="relay")
         apply_autotune_lane_policy_v74(write_backend, read_backend, role="relay")
         if write_backend == "rest":
-            data_write = rest_write or dav_write
+            if rest_write is None:
+                raise SystemExit("write backend resolved to REST but REST writer is unavailable")
+            data_write = rest_write
         elif write_backend == "extra-rest":
-            extra_write = rest_write or dav_write
+            if rest_write is None:
+                raise SystemExit("write backend resolved to extra-rest but REST writer is unavailable")
+            extra_write = rest_write
         if read_backend == "rest":
-            data_read = rest_read or dav_read
+            if rest_read is None:
+                raise SystemExit("read backend resolved to REST but REST reader is unavailable")
+            data_read = rest_read
         elif read_backend == "extra-rest":
-            extra_read = rest_read or dav_read
+            if rest_read is None:
+                raise SystemExit("read backend resolved to extra-rest but REST reader is unavailable")
+            extra_read = rest_read
         elif write_backend == "extra-rest":
             # Writer may use REST for extra, while this side/peer reads those same
             # pack objects through WebDAV because REST GET is bad or zero.
